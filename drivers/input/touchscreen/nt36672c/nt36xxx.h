@@ -71,6 +71,7 @@
 #define NVT_TOUCH_EXT_PROC 1
 #define MT_PROTOCOL_B 1
 #define WAKEUP_GESTURE 1
+#define DATA_PROTOCOL 30
 #define FUNCPAGE_PALM 4
 #define PACKET_PALM_ON 3
 #define PACKET_PALM_OFF 4
@@ -114,6 +115,9 @@ struct nvt_ts_data {
 	struct delayed_work nvt_fwu_work;
 	struct delayed_work nvt_lockdown_work;
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	struct device *mi_device;
+	bool palm_enabled;
+	bool palm_detected;
 	unsigned long mi_programmed;
 	u8 mi_values[15];
 #endif
@@ -235,9 +239,16 @@ void nvt_set_double_tap(struct nvt_ts_data *data, bool enable);
 int nvt_mi_register(struct nvt_ts_data *data);
 void nvt_mi_unregister(void);
 void nvt_restore_modes(struct nvt_ts_data *data);
+void nvt_palm_suspend(struct nvt_ts_data *data);
+bool nvt_palm_packet(struct nvt_ts_data *data, const u8 *point);
 #else
 static inline int nvt_mi_register(struct nvt_ts_data *data) { return 0; }
 static inline void nvt_mi_unregister(void) {}
 static inline void nvt_restore_modes(struct nvt_ts_data *data) {}
+static inline void nvt_palm_suspend(struct nvt_ts_data *data) {}
+static inline bool nvt_palm_packet(struct nvt_ts_data *data, const u8 *point)
+{
+	return false;
+}
 #endif
 #endif /* _LINUX_NVT_TOUCH_H */

@@ -76,6 +76,60 @@ static int nvt_send_mode(struct nvt_ts_data *data, int mode, int value)
 	return ret;
 }
 
+static bool nvt_mode_busy(struct nvt_ts_data *data)
+{
+	return data->dev_pm_suspend || data->ic_state == NVT_IC_SUSPEND_IN ||
+	       data->ic_state == NVT_IC_SUSPEND_OUT ||
+	       data->ic_state == NVT_IC_RESUME_IN;
+}
+
+static int nvt_set_palm(struct nvt_ts_data *data, bool enable)
+{
+	u8 buf[] = { EVENT_MAP_HOST_CMD, enable ? 0x73 : 0x74 };
+	int ret;
+
+	msleep(35);
+	ret = nvt_set_page(data->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+	if (ret)
+		return ret;
+	return CTP_SPI_WRITE(data->client, buf, sizeof(buf));
+}
+
+/* The threaded IRQ, PM paths and sysfs stores hold data->lock. */
+static void nvt_report_palm(struct nvt_ts_data *data, bool detected)
+{
+	if (!data->mi_device || data->palm_detected == detected)
+		return;
+
+	data->palm_detected = detected;
+	sysfs_notify(&data->mi_device->kobj, NULL, "palm_sensor");
+}
+
+bool nvt_palm_packet(struct nvt_ts_data *data, const u8 *point)
+{
+	if ((point[1] >> 3) != DATA_PROTOCOL || point[2] != FUNCPAGE_PALM)
+		return false;
+
+	/* Palm packets never contain coordinates or wake gestures. */
+	if (data->palm_enabled && !nvt_mode_busy(data)) {
+		if (point[3] == PACKET_PALM_ON)
+			nvt_report_palm(data, true);
+		else if (point[3] == PACKET_PALM_OFF)
+			nvt_report_palm(data, false);
+	}
+	return true;
+}
+
+void nvt_palm_suspend(struct nvt_ts_data *data)
+{
+	if (!data->palm_enabled)
+		return;
+
+	nvt_report_palm(data, false);
+	if (nvt_set_palm(data, false))
+		dev_warn(&data->client->dev, "Failed to suspend palm detection\n");
+}
+
 /* Caller holds the controller lock throughout the firmware download. */
 void nvt_restore_modes(struct nvt_ts_data *data)
 {
@@ -86,6 +140,8 @@ void nvt_restore_modes(struct nvt_ts_data *data)
 			dev_warn(&data->client->dev,
 				 "Failed to restore mode %u\n", i);
 	}
+	if (data->palm_enabled && nvt_set_palm(data, true))
+		dev_warn(&data->client->dev, "Failed to restore palm detection\n");
 }
 
 static int nvt_set_mode(struct nvt_ts_data *data, int mode, int value)
@@ -99,10 +155,7 @@ static int nvt_set_mode(struct nvt_ts_data *data, int mode, int value)
 	}
 
 	if (modes[mode].command) {
-		if (data->dev_pm_suspend ||
-		    data->ic_state == NVT_IC_SUSPEND_IN ||
-		    data->ic_state == NVT_IC_SUSPEND_OUT ||
-		    data->ic_state == NVT_IC_RESUME_IN)
+		if (nvt_mode_busy(data))
 			return -EAGAIN;
 
 		ret = nvt_send_mode(data, mode, value);
@@ -235,7 +288,54 @@ static ssize_t panel_color_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(panel_color);
 
+static ssize_t palm_sensor_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct nvt_ts_data *data = dev_get_drvdata(dev);
+	bool detected;
+
+	mutex_lock(&data->lock);
+	detected = data->palm_detected;
+	mutex_unlock(&data->lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", detected);
+}
+
+static ssize_t palm_sensor_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct nvt_ts_data *data = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&data->lock);
+	if (!data->mi_device) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	/* A firmware reload on resume replays the requested state. */
+	if (!nvt_mode_busy(data)) {
+		ret = nvt_set_palm(data, enable);
+		if (ret)
+			goto out;
+	}
+	data->palm_enabled = enable;
+	if (!enable)
+		nvt_report_palm(data, false);
+out:
+	mutex_unlock(&data->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR(palm_sensor, 0664, palm_sensor_show, palm_sensor_store);
+
 static struct attribute *nvt_mi_attrs[] = {
+	&dev_attr_palm_sensor.attr,
 	&dev_attr_touch_vendor.attr,
 	&dev_attr_panel_vendor.attr,
 	&dev_attr_panel_display.attr,
@@ -272,8 +372,12 @@ int nvt_mi_register(struct nvt_ts_data *data)
 
 	mutex_lock(&interface_lock);
 	ret = misc_register(&nvt_mi_device);
-	if (!ret)
+	if (!ret) {
+		mutex_lock(&data->lock);
+		data->mi_device = dev;
+		mutex_unlock(&data->lock);
 		controller = data;
+	}
 	mutex_unlock(&interface_lock);
 	if (!ret)
 		return 0;
@@ -291,6 +395,10 @@ void nvt_mi_unregister(void)
 		mutex_unlock(&interface_lock);
 		return;
 	}
+	mutex_lock(&controller->lock);
+	controller->mi_device = NULL;
+	controller->palm_enabled = false;
+	mutex_unlock(&controller->lock);
 	controller = NULL;
 	mutex_unlock(&interface_lock);
 

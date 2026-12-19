@@ -892,8 +892,6 @@ static void nvt_flash_proc_deinit(void)
 #define GESTURE_SLIDE_DOWN		22
 #define GESTURE_SLIDE_LEFT		23
 #define GESTURE_SLIDE_RIGHT		24
-/* customized gesture id */
-#define DATA_PROTOCOL			30
 
 /* function page definition */
 #define FUNCPAGE_GESTURE		1
@@ -1456,6 +1454,9 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		goto XFER_ERROR;
 	}
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
+
+	if (nvt_palm_packet(ts, point_data))
+		goto XFER_ERROR;
 
 #if WAKEUP_GESTURE
 	if (bTouchIsAwake == 0) {
@@ -2255,6 +2256,7 @@ static int32_t nvt_ts_suspend(struct device *dev)
 
 	mutex_lock(&ts->lock);
 	bTouchIsAwake = 0;
+	nvt_palm_suspend(ts);
 
 	mdelay(10);
 	if (ts->db_wakeup) {
