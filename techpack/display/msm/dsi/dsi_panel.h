@@ -214,6 +214,7 @@ struct dsi_panel {
 	atomic_t esd_recovery_pending;
 
 	bool panel_initialized;
+	char j17_readback[16];
 	bool te_using_watchdog_timer;
 	struct dsi_qsync_capabilities qsync_caps;
 
@@ -311,6 +312,7 @@ int dsi_panel_unprepare(struct dsi_panel *panel);
 
 int dsi_panel_post_unprepare(struct dsi_panel *panel);
 
+int dsi_panel_set_j17_param(struct dsi_panel *panel, u32 param);
 int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl);
 
 int dsi_panel_update_pps(struct dsi_panel *panel);

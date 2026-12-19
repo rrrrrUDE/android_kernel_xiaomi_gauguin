@@ -738,6 +738,50 @@ error:
 	return rc;
 }
 
+/* Xiaomi passes the J17 white point and luminance in the boot arguments. */
+static int dsi_panel_read_j17_calibration(struct dsi_panel *panel, u32 param)
+{
+	static const char prefix[] = "WpAndMaxlum:";
+	const char *data = strstr(saved_command_line, prefix);
+	unsigned int x, y, luminance;
+	char *buf = panel->j17_readback;
+	size_t size = sizeof(panel->j17_readback);
+
+	buf[0] = '\0';
+	if (!data)
+		return -ENODATA;
+
+	data += sizeof(prefix) - 1;
+	if (sscanf(data, "0x%2x,0x%2x,0x%2x", &x, &y, &luminance) != 3)
+		return -EINVAL;
+
+	if (param == 0xe)
+		scnprintf(buf, size, "p0=%up1=%u", x, y);
+	else
+		scnprintf(buf, size, "p0=%u", luminance);
+
+	return 0;
+}
+
+int dsi_panel_set_j17_param(struct dsi_panel *panel, u32 param)
+{
+	int ret;
+
+	mutex_lock(&panel->panel_lock);
+	switch (param) {
+	case 0xe: /* White point */
+	case 0xf: /* Maximum luminance */
+		ret = dsi_panel_read_j17_calibration(panel, param);
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+		break;
+	}
+	mutex_unlock(&panel->panel_lock);
+
+	return ret;
+}
+
 int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 {
 	int rc = 0;

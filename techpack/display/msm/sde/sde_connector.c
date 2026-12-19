@@ -1969,13 +1969,112 @@ static int sde_connector_init_debugfs(struct drm_connector *connector)
 }
 #endif
 
+static struct dsi_display *sde_j17_display(struct drm_connector *connector)
+{
+	struct dsi_display *display;
+	struct device_node *node;
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_DSI)
+		return NULL;
+
+	display = to_sde_connector(connector)->display;
+	if (!display || !display->panel || !display->panel_node)
+		return NULL;
+
+	node = display->panel_node;
+	if (of_node_name_eq(node, "qcom,mdss_dsi_j17_36_02_0a_dsc_video") ||
+	    of_node_name_eq(node, "qcom,mdss_dsi_j17_42_02_0b_dsc_video"))
+		return display;
+
+	return NULL;
+}
+
+static ssize_t panel_info_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = sde_j17_display(dev_get_drvdata(dev));
+	const char *name;
+
+	if (!display)
+		return -ENODEV;
+
+	name = strchr(display->panel_node->name, ',');
+	if (!name)
+		return -EINVAL;
+
+	return scnprintf(buf, PAGE_SIZE, "panel_name=%s\n", name + 1);
+}
+static DEVICE_ATTR_RO(panel_info);
+
+static ssize_t disp_param_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = sde_j17_display(dev_get_drvdata(dev));
+	struct dsi_panel *panel;
+	ssize_t ret;
+
+	if (!display)
+		return -ENODEV;
+
+	panel = display->panel;
+	mutex_lock(&panel->panel_lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%s", panel->j17_readback);
+	mutex_unlock(&panel->panel_lock);
+	return ret;
+}
+
+static ssize_t disp_param_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct dsi_display *display = sde_j17_display(dev_get_drvdata(dev));
+	u32 param;
+	int ret;
+
+	if (!display)
+		return -ENODEV;
+
+	ret = kstrtou32(buf, 16, &param);
+	if (ret)
+		return ret;
+
+	ret = dsi_panel_set_j17_param(display->panel, param);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(disp_param);
+
+static struct attribute *j17_attrs[] = {
+	&dev_attr_panel_info.attr,
+	&dev_attr_disp_param.attr,
+	NULL,
+};
+
+static const struct attribute_group j17_group = {
+	.attrs = j17_attrs,
+};
+
 static int sde_connector_late_register(struct drm_connector *connector)
 {
-	return sde_connector_init_debugfs(connector);
+	int ret;
+
+	ret = sde_connector_init_debugfs(connector);
+	if (ret)
+		return ret;
+
+	if (sde_j17_display(connector)) {
+		ret = sysfs_create_group(&connector->kdev->kobj, &j17_group);
+		if (ret)
+			dev_warn(connector->kdev, "J17 controls unavailable: %d\n",
+				 ret);
+	}
+
+	return 0;
 }
 
 static void sde_connector_early_unregister(struct drm_connector *connector)
 {
+	if (sde_j17_display(connector))
+		sysfs_remove_group(&connector->kdev->kobj, &j17_group);
 	/* debugfs under connector->debugfs are deleted by drm_debugfs */
 }
 
