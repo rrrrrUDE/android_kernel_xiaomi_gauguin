@@ -624,6 +624,14 @@ config RB5_GPIOS_ENABLE
 	  signals, GPIO 60 is default set to low to connect GPIOs
 	  140/145,116/117 to mezzanine connectors.
 
+config XLOGCHAR
+	tristate "Xiaomi xlog message queue"
+	help
+	  Provide /dev/xlog for Xiaomi services exchanging fixed 512-byte
+	  messages. This uses a 1 MiB in-memory queue and provides a kernel
+	  writer for compatible audio drivers. No data is stored on disk.
+	  Enable this only for userspace that implements the xlog service.
+
 config RANDOM_TRUST_CPU
 	bool "Initialize RNG using CPU RNG instructions"
 	default y
