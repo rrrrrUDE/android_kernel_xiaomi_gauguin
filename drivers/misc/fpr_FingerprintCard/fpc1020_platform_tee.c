@@ -51,8 +51,6 @@
 #define FPC1020_NAME "fpc1020"
 
 #define FPC_GPIO_NO_DEFAULT -1
-#define FPC_GPIO_NO_DEFINED -2
-#define FPC_GPIO_REQUEST_FAIL -3
 #define FPC_TTW_HOLD_TIME 2000
 
 #define RESET_LOW_SLEEP_MIN_US 5000
@@ -108,8 +106,9 @@ struct fpc1020_data {
 
 	struct mutex lock;	/* To set/get exported values in sysfs */
 	bool prepared;
-	bool irq_requested;
-	bool gpios_requested;
+	int irq;
+	bool irq_enabled;
+	bool wake_enabled;
 
 	atomic_t wakeup_enabled;	/* Used both in ISR and non-ISR */
 	int irqf;
@@ -175,148 +174,77 @@ static const struct input_device_id ids[] = {
 	{ },
 };
 
-static int reset_gpio_res(struct fpc1020_data *fpc1020);
-
-/*
- * request/release GPIO for voltage control.
- *
- */
-static int request_vreg_gpio(struct fpc1020_data *fpc1020, bool enable);
-static int irq_setup(struct fpc1020_data *fpc1020, bool enable);
-static int vreg_setup(struct fpc1020_data *fpc1020, const char *name,
-		      bool enable);
-static int device_prepare(struct fpc1020_data *fpc1020, bool enable);
 static irqreturn_t fpc1020_irq_handler(int irq, void *handle);
-static int fpc1020_request_named_gpio(struct fpc1020_data *fpc1020,
-				      const char *label, int *gpio);
-static int hw_reset(struct fpc1020_data *fpc1020);
 
-static int reset_gpio_res(struct fpc1020_data *fpc1020)
+/* The HAL selects one of two fingerprint sensors sharing the IRQ pin. */
+static int request_vreg_gpio(struct fpc1020_data *fpc, bool enable)
 {
-	int rc = 0;
-	struct device *dev;
+	struct device *dev = fpc->dev;
+	int gpio, irq, ret = 0;
 
-	if (!fpc1020) {
-		rc = -ENOMEM;
-		printk
-		    ("fpc %s: failed to allocate memory for struct fpc1020_data!\n",
-		     __func__);
-		return rc;
+	mutex_lock(&fpc->lock);
+	if (enable == gpio_is_valid(fpc->irq_gpio))
+		goto out;
+
+	if (!enable) {
+		if (fpc->wake_enabled) {
+			ret = disable_irq_wake(fpc->irq);
+			if (ret)
+				dev_warn(dev, "Cannot disable IRQ wake: %d\n", ret);
+		}
+		devm_free_irq(dev, fpc->irq, fpc);
+		devm_gpio_free(dev, fpc->irq_gpio);
+		fpc->irq_gpio = FPC_GPIO_NO_DEFAULT;
+		fpc->irq_enabled = false;
+		fpc->wake_enabled = false;
+		fpc->prepared = false;
+		goto out;
 	}
 
-	dev = fpc1020->dev;
-	dev_info(dev, "fpc %s --->: enter!\n", __func__);
+	gpio = of_get_named_gpio(dev->of_node, "fpc,gpio_irq", 0);
+	if (gpio < 0) {
+		ret = gpio;
+		goto out;
+	}
 
-	fpc1020->irq_gpio = FPC_GPIO_NO_DEFAULT;
-	dev_info(dev, "fpc %s <---: exit!\n", __func__);
+	ret = devm_gpio_request_one(dev, gpio, GPIOF_IN, "fpc,gpio_irq");
+	if (ret)
+		goto out;
 
-	return rc;
+	irq = gpio_to_irq(gpio);
+	if (irq < 0) {
+		ret = irq;
+		goto free_gpio;
+	}
+
+	ret = devm_request_threaded_irq(dev, irq, NULL, fpc1020_irq_handler,
+					fpc->irqf, dev_name(dev), fpc);
+	if (ret)
+		goto free_gpio;
+
+	fpc->irq_gpio = gpio;
+	fpc->irq = irq;
+	fpc->irq_enabled = true;
+	goto out;
+
+free_gpio:
+	devm_gpio_free(dev, gpio);
+out:
+	mutex_unlock(&fpc->lock);
+	return ret;
 }
 
-static int request_vreg_gpio(struct fpc1020_data *fpc1020, bool enable)
+static int irq_setup(struct fpc1020_data *fpc, bool enable)
 {
-	int rc = 0;
-	struct device *dev = fpc1020->dev;
+	int ret;
 
-	dev_info(dev, "fpc %s --->: enter!\n", __func__);
+	if (fpc->wake_enabled == enable)
+		return 0;
 
-	mutex_lock(&fpc1020->lock);
-
-	if (enable && !fpc1020->gpios_requested) {
-		rc = fpc1020_request_named_gpio(fpc1020, "fpc,gpio_irq",
-						&fpc1020->irq_gpio);
-		if (rc) {
-			pr_err("fpc irq gpio request failed!\n");
-			goto release_irq_gpio;
-		} else {
-			dev_info(dev, "fpc irq gpio applied at  %d\n",
-				 fpc1020->irq_gpio);
-		}
-
-		dev_info(dev, "fpc irq gpio requested successfully!\n");
-
-		if (fpc1020->irq_requested) {
-			devm_free_irq(dev, gpio_to_irq(fpc1020->irq_gpio), fpc1020);
-			fpc1020->irq_requested = false;
-			dev_info(dev,
-				 "fpc irq has been requested already, free firstly!\n");
-		}
-
-		rc = devm_request_threaded_irq(dev,
-					       gpio_to_irq(fpc1020->irq_gpio),
-					       NULL, fpc1020_irq_handler,
-					       fpc1020->irqf, dev_name(dev),
-					       fpc1020);
-		if (rc) {
-			pr_err("fpc could not request irq %d\n",
-			       gpio_to_irq(fpc1020->irq_gpio));
-
-			goto release_irq_gpio;
-		}
-
-		fpc1020->irq_requested = true;
-		fpc1020->gpios_requested = true;
-		dev_info(dev, "fpc requested irq %d\n",
-			 gpio_to_irq(fpc1020->irq_gpio));
-	} else if (!enable && fpc1020->gpios_requested) {
-		if (fpc1020->irq_requested) {
-			devm_free_irq(dev, gpio_to_irq(fpc1020->irq_gpio),
-				      fpc1020);
-			dev_info(dev, "fpc irq free successfully!\n");
-			fpc1020->irq_requested = false;
-		}
-
-release_irq_gpio:
-		if (gpio_is_valid(fpc1020->irq_gpio)) {
-			devm_gpio_free(dev, fpc1020->irq_gpio);
-			fpc1020->irq_gpio = FPC_GPIO_NO_DEFAULT;
-			dev_info(dev, "fpc irq gpio released successfully!\n");
-		}
-
-		fpc1020->gpios_requested = false;
-	} else {
-		dev_info(dev, "%s: enable: %d, gpios_requested: %d ???\n",
-			 __func__, enable, fpc1020->gpios_requested);
-	}
-
-	mutex_unlock(&fpc1020->lock);
-	dev_info(dev, "fpc %s <---: exit!\n", __func__);
-	return rc;
-}
-
-static int irq_setup(struct fpc1020_data *fpc1020, bool enable)
-{
-
-	int rc = 0;
-
-	struct device *dev = fpc1020->dev;
-
-	if (enable) {
-		dev_info(dev, "fpc %s --->: enter, for enable irq!\n",
-			 __func__);
-	} else {
-		dev_info(dev, "fpc %s --->: enter, for disable irq!\n",
-			 __func__);
-	}
-
-	if (gpio_is_valid(fpc1020->irq_gpio)) {
-
-		dev_info(dev, "fpc %s irq_gpio is validate!\n", __func__);
-
-		if (enable) {
-			enable_irq_wake(gpio_to_irq(fpc1020->irq_gpio));
-			dev_info(dev, "fpc irq_gpio is enable.\n");
-		} else {
-			disable_irq_wake(gpio_to_irq(fpc1020->irq_gpio));
-			dev_info(dev, "fpc irq_gpio is disable.\n");
-		}
-	} else {
-		dev_info(dev, "fpc %s irq_gpio is invalidate!\n", __func__);
-		rc = -EINVAL;
-	}
-
-	dev_info(dev, "fpc %s <---: exit!\n", __func__);
-	return rc;
+	ret = irq_set_irq_wake(fpc->irq, enable);
+	if (!ret)
+		fpc->wake_enabled = enable;
+	return ret;
 }
 
 static int vreg_setup(struct fpc1020_data *fpc1020, const char *name,
@@ -546,7 +474,10 @@ static ssize_t hw_reset_set(struct device *dev,
 
 	if (!strncmp(buf, "reset", strlen("reset"))) {
 		mutex_lock(&fpc1020->lock);
-		rc = hw_reset(fpc1020);
+		if (gpio_is_valid(fpc1020->irq_gpio))
+			rc = hw_reset(fpc1020);
+		else
+			rc = -ENODEV;
 		mutex_unlock(&fpc1020->lock);
 	} else
 		return -EINVAL;
@@ -583,6 +514,11 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
 	}
 
 	mutex_lock(&fpc1020->lock);
+
+	if (!gpio_is_valid(fpc1020->irq_gpio)) {
+		mutex_unlock(&fpc1020->lock);
+		return enable ? -ENODEV : 0;
+	}
 
 	if (enable && !fpc1020->prepared) {
 
@@ -710,7 +646,14 @@ static inline ssize_t irq_get(struct device *dev,
 		       struct device_attribute *attr, char *buf)
 {
 	struct fpc1020_data *fpc1020 = dev_get_drvdata(dev);
-	int irq = gpio_get_value(fpc1020->irq_gpio);
+	int irq = -ENODEV;
+
+	mutex_lock(&fpc1020->lock);
+	if (gpio_is_valid(fpc1020->irq_gpio))
+		irq = gpio_get_value(fpc1020->irq_gpio);
+	mutex_unlock(&fpc1020->lock);
+	if (irq < 0)
+		return irq;
 
 	return scnprintf(buf, PAGE_SIZE, "%i\n", irq);
 }
@@ -745,22 +688,27 @@ static ssize_t irq_enable_set(struct device *dev,
 			      struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
-	int rc = 0;
-	struct fpc1020_data *fpc1020 = dev_get_drvdata(dev);
+	struct fpc1020_data *fpc = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
 
-	if (!strncmp(buf, "1", strlen("1"))) {
-		mutex_lock(&fpc1020->lock);
-		enable_irq(gpio_to_irq(fpc1020->irq_gpio));
-		mutex_unlock(&fpc1020->lock);
-		pr_debug("fpc enable irq\n");
-	} else if (!strncmp(buf, "0", strlen("0"))) {
-		mutex_lock(&fpc1020->lock);
-		disable_irq(gpio_to_irq(fpc1020->irq_gpio));
-		mutex_unlock(&fpc1020->lock);
-		pr_debug("fpc disable irq\n");
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fpc->lock);
+	if (!gpio_is_valid(fpc->irq_gpio)) {
+		ret = -ENODEV;
+	} else if (enable != fpc->irq_enabled) {
+		if (enable)
+			enable_irq(fpc->irq);
+		else
+			disable_irq(fpc->irq);
+		fpc->irq_enabled = enable;
 	}
+	mutex_unlock(&fpc->lock);
 
-	return rc ? rc : count;
+	return ret ? ret : count;
 }
 
 static DEVICE_ATTR(irq_enable, S_IWUSR | S_IRUSR | S_IRGRP | S_IWGRP, NULL,
@@ -801,34 +749,6 @@ static irqreturn_t fpc1020_irq_handler(int irq, void *handle)
 	sysfs_notify(&fpc1020->dev->kobj, NULL, dev_attr_irq.attr.name);
 
 	return IRQ_HANDLED;
-}
-
-static int fpc1020_request_named_gpio(struct fpc1020_data *fpc1020,
-				      const char *label, int *gpio)
-{
-	int rc;
-	struct device *dev = fpc1020->dev;
-	struct device_node *np = dev->of_node;
-
-	dev_dbg(dev, "fpc %s --->: enter!\n", __func__);
-
-	rc = of_get_named_gpio(np, label, 0);
-
-	if (rc < 0) {
-		dev_err(dev, "failed to get '%s'\n", label);
-		return FPC_GPIO_NO_DEFINED;
-	}
-	*gpio = rc;
-
-	rc = devm_gpio_request(dev, *gpio, label);
-	if (rc) {
-		dev_err(dev, "failed to request gpio %d\n", *gpio);
-		return FPC_GPIO_REQUEST_FAIL;
-	}
-
-	dev_dbg(dev, "fpc %s <--- %s at %d\n", __func__, label, *gpio);
-
-	return 0;
 }
 
 static int fpc1020_probe(struct platform_device *pdev)
@@ -889,8 +809,6 @@ static int fpc1020_probe(struct platform_device *pdev)
 	atomic_set(&fpc1020->wakeup_enabled, 1);
 
 	fpc1020->irqf = IRQF_TRIGGER_RISING | IRQF_ONESHOT;
-	fpc1020->irq_requested = false;
-	fpc1020->gpios_requested = false;
 	device_init_wakeup(dev, 1);
 /*
 	if (of_property_read_bool(dev->of_node, "fpc,enable-wakeup")) {
@@ -918,9 +836,7 @@ static int fpc1020_probe(struct platform_device *pdev)
 		goto unregister_wakeup;
 	}
 
-	rc = reset_gpio_res(fpc1020);
-	if (rc)
-		goto unregister_handler;
+	fpc1020->irq_gpio = FPC_GPIO_NO_DEFAULT;
 
 	rc = sysfs_create_group(&dev->kobj, &attribute_group);
 	if (rc)
@@ -928,7 +844,8 @@ static int fpc1020_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(dev->of_node, "fpc,enable-on-boot")) {
 		dev_info(dev, "Enabling hardware\n");
-		(void)device_prepare(fpc1020, true);
+		if (!request_vreg_gpio(fpc1020, true))
+			device_prepare(fpc1020, true);
 	}
 
 	//rc = hw_reset(fpc1020);
