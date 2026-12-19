@@ -223,6 +223,54 @@
 				07 08 02 04 00];
 			qcom,display-topology = <1 1 1>;
 			qcom,default-topology-index = <0>;
+
+			mi,mdss-dsi-cabcuion-command = [
+				15 00 00 00 00 00 02 FF 10
+				15 01 00 00 00 00 02 55 01
+			];
+			mi,mdss-dsi-cabcuion-command-state = "dsi_hs_mode";
+
+			mi,mdss-dsi-cabcstillon-command = [
+				15 00 00 00 00 00 02 FF 10
+				15 01 00 00 00 00 02 55 02
+			];
+			mi,mdss-dsi-cabcstillon-command-state = "dsi_hs_mode";
+
+			mi,mdss-dsi-cabcmovieon-command = [
+				15 00 00 00 00 00 02 FF 10
+				15 01 00 00 00 00 02 55 03
+			];
+			mi,mdss-dsi-cabcmovieon-command-state = "dsi_hs_mode";
+
+			mi,mdss-dsi-cabcoff-command = [
+				15 00 00 00 00 00 02 FF 10
+				15 01 00 00 00 00 02 55 00
+			];
+			mi,mdss-dsi-cabcoff-command-state = "dsi_hs_mode";
+
+			mi,mdss-dsi-cabc-dimmming-command = [
+				15 00 00 00 00 00 02 FF 10
+				15 01 00 00 00 00 02 53 2C
+			];
+			mi,mdss-dsi-cabc-dimmming-command-state = "dsi_hs_mode";
+
+			mi,mdss-dsi-lcd-hbm-off-command = [
+				15 00 00 00 00 00 02 FF 10
+				39 01 00 00 00 00 03 51 0C 27
+			];
+			mi,mdss-dsi-lcd-hbm-off-command-state = "dsi_lp_mode";
+
+			mi,mdss-dsi-lcd-hbm-l1-on-command = [
+				15 00 00 00 00 00 02 FF 10
+				39 01 00 00 00 00 03 51 0D F2
+			];
+			mi,mdss-dsi-lcd-hbm-l1-on-command-state = "dsi_lp_mode";
+
+			mi,mdss-dsi-lcd-hbm-l2-on-command = [
+				15 00 00 00 00 00 02 FF 10
+				39 01 00 00 00 00 03 51 0F 3A
+			];
+			mi,mdss-dsi-lcd-hbm-l2-on-command-state = "dsi_lp_mode";
 		};
 	};
 };

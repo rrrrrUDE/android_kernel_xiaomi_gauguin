@@ -763,6 +763,19 @@ static int dsi_panel_read_j17_calibration(struct dsi_panel *panel, u32 param)
 	return 0;
 }
 
+static int dsi_panel_send_j17_cmd(struct dsi_panel *panel,
+				  enum dsi_cmd_set_type type)
+{
+	if (!panel->panel_initialized || panel->power_mode != SDE_MODE_DPMS_ON ||
+	    !panel->cur_mode || !panel->cur_mode->priv_info)
+		return -EAGAIN;
+
+	if (!panel->cur_mode->priv_info->cmd_sets[type].count)
+		return -EOPNOTSUPP;
+
+	return dsi_panel_tx_cmd_set(panel, type);
+}
+
 int dsi_panel_set_j17_param(struct dsi_panel *panel, u32 param)
 {
 	int ret;
@@ -772,6 +785,30 @@ int dsi_panel_set_j17_param(struct dsi_panel *panel, u32 param)
 	case 0xe: /* White point */
 	case 0xf: /* Maximum luminance */
 		ret = dsi_panel_read_j17_calibration(panel, param);
+		break;
+	case 0x100:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_CABC_UI);
+		break;
+	case 0x200:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_CABC_STILL);
+		break;
+	case 0x300:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_CABC_MOVIE);
+		break;
+	case 0x400:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_CABC_OFF);
+		break;
+	case 0xd00:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_CABC_DIMMING);
+		break;
+	case 0xa0000:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_LCD_HBM_OFF);
+		break;
+	case 0xb0000:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_LCD_HBM_L1);
+		break;
+	case 0xc0000:
+		ret = dsi_panel_send_j17_cmd(panel, DSI_CMD_SET_J17_LCD_HBM_L2);
 		break;
 	default:
 		ret = -EOPNOTSUPP;
@@ -1878,6 +1915,14 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"qcom,mdss-dsi-post-mode-switch-on-command",
 	"qcom,mdss-dsi-qsync-on-commands",
 	"qcom,mdss-dsi-qsync-off-commands",
+	"mi,mdss-dsi-cabcuion-command",
+	"mi,mdss-dsi-cabcstillon-command",
+	"mi,mdss-dsi-cabcmovieon-command",
+	"mi,mdss-dsi-cabcoff-command",
+	"mi,mdss-dsi-cabc-dimmming-command",
+	"mi,mdss-dsi-lcd-hbm-off-command",
+	"mi,mdss-dsi-lcd-hbm-l1-on-command",
+	"mi,mdss-dsi-lcd-hbm-l2-on-command",
 };
 
 const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
@@ -1904,6 +1949,14 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"qcom,mdss-dsi-post-mode-switch-on-command-state",
 	"qcom,mdss-dsi-qsync-on-commands-state",
 	"qcom,mdss-dsi-qsync-off-commands-state",
+	"mi,mdss-dsi-cabcuion-command-state",
+	"mi,mdss-dsi-cabcstillon-command-state",
+	"mi,mdss-dsi-cabcmovieon-command-state",
+	"mi,mdss-dsi-cabcoff-command-state",
+	"mi,mdss-dsi-cabc-dimmming-command-state",
+	"mi,mdss-dsi-lcd-hbm-off-command-state",
+	"mi,mdss-dsi-lcd-hbm-l1-on-command-state",
+	"mi,mdss-dsi-lcd-hbm-l2-on-command-state",
 };
 
 static int dsi_panel_get_cmd_pkt_count(const char *data, u32 length, u32 *cnt)

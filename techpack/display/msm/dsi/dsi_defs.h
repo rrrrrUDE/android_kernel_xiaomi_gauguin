@@ -281,6 +281,14 @@ enum dsi_dyn_clk_feature_type {
  * @DSI_CMD_SET_POST_TIMING_SWITCH:        Post timing switch
  * @DSI_CMD_SET_QSYNC_ON                   Enable qsync mode
  * @DSI_CMD_SET_QSYNC_OFF                  Disable qsync mode
+ * @DSI_CMD_SET_J17_CABC_UI: UI adaptive backlight
+ * @DSI_CMD_SET_J17_CABC_STILL: Still image adaptive backlight
+ * @DSI_CMD_SET_J17_CABC_MOVIE: Video adaptive backlight
+ * @DSI_CMD_SET_J17_CABC_OFF: Disable adaptive backlight
+ * @DSI_CMD_SET_J17_CABC_DIMMING: Adaptive backlight dimming
+ * @DSI_CMD_SET_J17_LCD_HBM_OFF: Exit LCD high brightness
+ * @DSI_CMD_SET_J17_LCD_HBM_L1: LCD high brightness level 1
+ * @DSI_CMD_SET_J17_LCD_HBM_L2: LCD high brightness level 2
  * @DSI_CMD_SET_MAX
  */
 enum dsi_cmd_set_type {
@@ -307,6 +315,14 @@ enum dsi_cmd_set_type {
 	DSI_CMD_SET_POST_TIMING_SWITCH,
 	DSI_CMD_SET_QSYNC_ON,
 	DSI_CMD_SET_QSYNC_OFF,
+	DSI_CMD_SET_J17_CABC_UI,
+	DSI_CMD_SET_J17_CABC_STILL,
+	DSI_CMD_SET_J17_CABC_MOVIE,
+	DSI_CMD_SET_J17_CABC_OFF,
+	DSI_CMD_SET_J17_CABC_DIMMING,
+	DSI_CMD_SET_J17_LCD_HBM_OFF,
+	DSI_CMD_SET_J17_LCD_HBM_L1,
+	DSI_CMD_SET_J17_LCD_HBM_L2,
 	DSI_CMD_SET_MAX
 };
 
