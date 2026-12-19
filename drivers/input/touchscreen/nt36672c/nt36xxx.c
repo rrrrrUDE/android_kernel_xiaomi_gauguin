@@ -28,6 +28,7 @@
 #include <linux/input/mt.h>
 #include <linux/of_gpio.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
 #include <linux/init.h>
 
 #include <drm/drm_panel.h>
@@ -965,10 +966,10 @@ return:
 	n.a.
 *******************************************************/
 #ifdef CONFIG_OF
-static int32_t nvt_parse_dt(struct device *dev)
+static int32_t nvt_parse_dt(struct device *dev, struct device_node *np)
 {
 	struct nvt_config_info *config_info;
-	struct device_node *temp, *np = dev->of_node;
+	struct device_node *temp;
 	int32_t ret = 0;
 	uint32_t temp_val;
 
@@ -1012,7 +1013,8 @@ static int32_t nvt_parse_dt(struct device *dev)
 		NVT_LOG("spi-max-frequency: %u\n", ts->spi_max_freq);
 	}
 
-	ts->config_array = devm_kzalloc(dev, ts->config_array_size * sizeof(struct nvt_config_info), GFP_KERNEL);
+	ts->config_array = devm_kcalloc(dev, ts->config_array_size,
+					 sizeof(*ts->config_array), GFP_KERNEL);
 	if (!ts->config_array) {
 		NVT_ERR("Unable to allocate memory\n");
 		return -ENOMEM;
@@ -1020,47 +1022,32 @@ static int32_t nvt_parse_dt(struct device *dev)
 
 
 	config_info = ts->config_array;
-	for_each_child_of_node(np, temp) {
+	for_each_available_child_of_node(np, temp) {
+		/* The stock node also contains manufacturing test criteria. */
+		if (of_property_read_u32(temp, "novatek,tp-vendor", &temp_val))
+			continue;
+
 		if (config_info - ts->config_array >= ts->config_array_size) {
-			NVT_LOG("parse %ld config down\n", config_info - ts->config_array);
+			of_node_put(temp);
 			break;
 		}
 
-		ret = of_property_read_u32(temp, "novatek,tp-vendor", &temp_val);
-		if (ret) {
-			NVT_ERR("Unable to read tp vendor\n");
-		} else {
-			config_info->tp_vendor = (u8) temp_val;
-			NVT_LOG("tp vendor: %u", config_info->tp_vendor);
-		}
+		config_info->tp_vendor = temp_val;
+		if (of_property_read_u32(temp, "novatek,display-maker",
+					 &temp_val))
+			continue;
+		config_info->display_maker = temp_val;
 
-		ret = of_property_read_u32(temp, "novatek,display-maker", &temp_val);
-		if (ret) {
-			NVT_ERR("Unable to read tp hw version\n");
-		} else {
-			config_info->display_maker = (u8) temp_val;
-			NVT_LOG("tp hw version: %u", config_info->display_maker);
-		}
-
-		ret = of_property_read_string(temp, "novatek,fw-name",
-						&config_info->nvt_fw_name);
-		if (ret && (ret != -EINVAL)) {
-			NVT_ERR("Unable to read fw name\n");
-		} else {
-			NVT_LOG("fw_name: %s", config_info->nvt_fw_name);
-		}
-
-		ret = of_property_read_string(temp, "novatek,mp-name",
-						&config_info->nvt_mp_name);
-		if (ret && (ret != -EINVAL)) {
-			NVT_ERR("Unable to read mp name\n");
-		} else {
-			NVT_LOG("mp_name: %s", config_info->nvt_mp_name);
-		}
+		if (of_property_read_string(temp, "novatek,fw-name",
+					    &config_info->nvt_fw_name) ||
+		    of_property_read_string(temp, "novatek,mp-name",
+					    &config_info->nvt_mp_name))
+			continue;
 
 		config_info++;
 	}
-	return ret;
+	ts->config_array_size = config_info - ts->config_array;
+	return 0;
 }
 #endif
 
@@ -1607,11 +1594,16 @@ out:
 	return ret;
 }
 
-static int nvt_pinctrl_init(struct nvt_ts_data *nvt_data)
+static void nvt_put_pinctrl(void *data)
+{
+	pinctrl_put(data);
+}
+
+static int nvt_pinctrl_init(struct nvt_ts_data *nvt_data, struct device *dev)
 {
 	int retval = 0;
 	/* Get pinctrl if target uses pinctrl */
-	nvt_data->ts_pinctrl = devm_pinctrl_get(&nvt_data->client->dev);
+	nvt_data->ts_pinctrl = pinctrl_get(dev);
 	NVT_LOG("%s Enter\n", __func__);
 	if (IS_ERR_OR_NULL(nvt_data->ts_pinctrl)) {
 		retval = PTR_ERR(nvt_data->ts_pinctrl);
@@ -1639,9 +1631,14 @@ static int nvt_pinctrl_init(struct nvt_ts_data *nvt_data)
 		goto err_pinctrl_lookup;
 	}
 
+	retval = devm_add_action_or_reset(&nvt_data->client->dev,
+					  nvt_put_pinctrl, nvt_data->ts_pinctrl);
+	if (retval)
+		goto err_pinctrl_get;
+
 	return 0;
 err_pinctrl_lookup:
-	devm_pinctrl_put(nvt_data->ts_pinctrl);
+	pinctrl_put(nvt_data->ts_pinctrl);
 err_pinctrl_get:
 	nvt_data->ts_pinctrl = NULL;
 	return retval;
@@ -1688,6 +1685,43 @@ static void get_lockdown_info(struct work_struct *work)
 	}
 }
 
+static void nvt_put_device(void *data)
+{
+	put_device(data);
+}
+
+/*
+ * MiCode describes the SPI endpoint and the Novatek GPIOs and pinctrl
+ * states on separate nodes. Keep allocations tied to the SPI driver.
+ */
+static struct device *nvt_config_device(struct device *dev)
+{
+	struct platform_device *pdev;
+	struct device_node *np;
+	int ret;
+
+	if (!of_device_is_compatible(dev->of_node, "xiaomi,spi-for-tp"))
+		return dev;
+
+	np = of_find_compatible_node(NULL, NULL, "novatek,NVT-ts-spi");
+	if (!np || !of_device_is_available(np) ||
+	    !of_node_name_eq(np, "ts_novatek")) {
+		of_node_put(np);
+		return ERR_PTR(-ENODEV);
+	}
+
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	ret = devm_add_action_or_reset(dev, nvt_put_device, &pdev->dev);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return &pdev->dev;
+}
+
 static int nvt_ts_check_dt(struct device_node *np)
 {
 	int i;
@@ -1723,15 +1757,31 @@ return:
 *******************************************************/
 static int32_t nvt_ts_probe(struct spi_device *client)
 {
+	struct device *config;
+	struct device_node *np;
 	int32_t ret = 0;
 	int32_t retry = 0;
 
 	NVT_LOG("start\n");
 
-	if (nvt_ts_check_dt(client->dev.of_node)) {
-		ret = -EPROBE_DEFER;
-		return ret;
+	config = nvt_config_device(&client->dev);
+	if (IS_ERR(config))
+		return PTR_ERR(config);
+
+	active_panel = NULL;
+	if (config != &client->dev &&
+	    !of_find_property(config->of_node, "panel", NULL)) {
+		/* The stock overlay lists both J17 panels on the notifier. */
+		np = of_find_compatible_node(NULL, NULL, "qcom,msm-notifier");
+		if (!np)
+			return -ENODEV;
+		ret = nvt_ts_check_dt(np);
+		of_node_put(np);
+	} else {
+		ret = nvt_ts_check_dt(config->of_node);
 	}
+	if (ret)
+		return -EPROBE_DEFER;
 
 	ts = kzalloc(sizeof(struct nvt_ts_data), GFP_KERNEL);
 	if (ts == NULL) {
@@ -1749,7 +1799,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 
 	/* ---parse dts--- */
-	ret = nvt_parse_dt(&client->dev);
+	ret = nvt_parse_dt(&client->dev, config->of_node);
 	if (ret) {
 		NVT_ERR("parse dt error\n");
 		goto err_spi_setup;
@@ -1776,7 +1826,9 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	NVT_LOG("mode=%d, max_speed_hz=%d\n", ts->client->mode, ts->client->max_speed_hz);
 
-	ret = nvt_pinctrl_init(ts);
+	ret = nvt_pinctrl_init(ts, config);
+	if (ret == -EPROBE_DEFER || (ret && config != &client->dev))
+		goto err_spi_setup;
 	if (!ret && ts->ts_pinctrl) {
 		ret = pinctrl_select_state(ts->ts_pinctrl, ts->pinctrl_state_active);
 
@@ -1969,11 +2021,10 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	INIT_WORK(&ts->resume_work, nvt_resume_work);
 
 	ts->drm_notif.notifier_call = nvt_drm_notifier_callback;
-	if (active_panel &&
-		drm_panel_notifier_register(active_panel,
-			&ts->drm_notif) < 0) {
-		NVT_ERR("register notifier failed!\n");
-		goto err_register_drm_notif_failed;
+	if (active_panel) {
+		ret = drm_panel_notifier_register(active_panel, &ts->drm_notif);
+		if (ret < 0)
+			goto err_register_drm_notif_failed;
 	}
 
 	nvt_cmds_panel_info();
@@ -1985,8 +2036,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	return 0;
 
-	if (active_panel)
-		drm_panel_notifier_unregister(active_panel, &ts->drm_notif);
 err_register_drm_notif_failed:
 	destroy_workqueue(ts->event_wq);
 err_alloc_failed:
@@ -2394,6 +2443,7 @@ static const struct spi_device_id nvt_ts_id[] = {
 #ifdef CONFIG_OF
 static struct of_device_id nvt_match_table[] = {
 	{ .compatible = "novatek,NVT-ts-spi",},
+	{ .compatible = "xiaomi,spi-for-tp" },
 	{ },
 };
 #endif
