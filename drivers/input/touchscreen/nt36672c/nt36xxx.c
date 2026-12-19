@@ -1916,13 +1916,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	for (retry = 0; retry < (sizeof(gesture_key_array) / sizeof(gesture_key_array[0])); retry++) {
 		input_set_capability(ts->input_dev, EV_KEY, gesture_key_array[retry]);
 	}
-
-#ifdef CONFIG_TOUCHSCREEN_COMMON
-	ret = tp_common_set_double_tap_ops(&double_tap_ops);
-	if (ret < 0)
-		NVT_ERR("%s: Failed to create double_tap node err=%d\n",
-			__func__, ret);
-#endif
 #endif
 
 	sprintf(ts->phys, "input/ts");
@@ -2036,6 +2029,15 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	if (ret)
 		dev_warn(&client->dev, "Xiaomi touch unavailable: %d\n", ret);
 
+#if WAKEUP_GESTURE && defined(CONFIG_TOUCHSCREEN_COMMON)
+	ret = tp_common_set_double_tap_ops(&double_tap_ops);
+	if (ret < 0)
+		NVT_ERR("%s: Failed to create double_tap node err=%d\n",
+			__func__, ret);
+	else
+		ts->double_tap_registered = true;
+#endif
+
 	NVT_LOG("end\n");
 
 	nvt_irq_enable(true);
@@ -2108,6 +2110,17 @@ err_ckeck_full_duplex:
 	return ret;
 }
 
+static void nvt_unregister_controls(void)
+{
+#if WAKEUP_GESTURE && defined(CONFIG_TOUCHSCREEN_COMMON)
+	if (ts->double_tap_registered) {
+		tp_common_set_double_tap_ops(NULL);
+		ts->double_tap_registered = false;
+	}
+#endif
+	nvt_mi_unregister();
+}
+
 /*******************************************************
 Description:
 	Novatek touchscreen driver release function.
@@ -2118,7 +2131,7 @@ return:
 static int32_t nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
-	nvt_mi_unregister();
+	nvt_unregister_controls();
 
 	if (active_panel)
 		drm_panel_notifier_unregister(active_panel, &ts->drm_notif);
@@ -2181,7 +2194,7 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
-	nvt_mi_unregister();
+	nvt_unregister_controls();
 
 	nvt_irq_enable(false);
 

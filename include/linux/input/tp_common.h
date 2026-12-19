@@ -10,6 +10,7 @@ struct tp_common_ops {
 			 const char *buf, size_t count);
 };
 
+/* Pass NULL to remove the attribute and drain outstanding callbacks. */
 int tp_common_set_capacitive_keys_ops(struct tp_common_ops *ops);
 int tp_common_set_double_tap_ops(struct tp_common_ops *ops);
 int tp_common_set_reversed_keys_ops(struct tp_common_ops *ops);

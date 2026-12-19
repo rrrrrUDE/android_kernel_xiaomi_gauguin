@@ -8,6 +8,14 @@ struct kobject *touchpanel_kobj;
 	{                                                                      \
 		static struct kobj_attribute kattr =                           \
 			__ATTR(type, (S_IWUSR | S_IRUGO), NULL, NULL);         \
+		if (!touchpanel_kobj)                                          \
+			return -ENODEV;                                        \
+		if (!ops) {                                                    \
+			sysfs_remove_file(touchpanel_kobj, &kattr.attr);       \
+			kattr.show = NULL;                                     \
+			kattr.store = NULL;                                    \
+			return 0;                                              \
+		}                                                              \
 		kattr.show = ops->show;                                        \
 		kattr.store = ops->store;                                      \
 		return sysfs_create_file(touchpanel_kobj, &kattr.attr);        \
