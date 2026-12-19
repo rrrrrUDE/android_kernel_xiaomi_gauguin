@@ -15,7 +15,7 @@
 #include <linux/interrupt.h>
 #include <linux/ioctl.h>
 #include <linux/irq.h>
-#include <linux/list.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_gpio.h>
@@ -26,239 +26,346 @@
 #include <net/netlink.h>
 #include <net/sock.h>
 
-static struct gf_dev {
-	dev_t devt;
-	struct list_head device_entry;
-	struct platform_device *spi;
-	struct input_dev *input;
-	struct regulator *vreg;
-	signed irq_gpio, rst_gpio;
-	int irq, irq_enabled;
-} gf;
-
-#define MAX_MSGSIZE 2
-static struct sock *nl_sk = NULL;
-static int pid = -1;
-static inline int sendnlmsg(void)
-{
-	struct sk_buff *skb_1 = alloc_skb(NLMSG_SPACE(MAX_MSGSIZE), GFP_KERNEL);
-	struct nlmsghdr *nlh = nlmsg_put(skb_1, 0, 0, 0, MAX_MSGSIZE, 0);
-	char msg[MAX_MSGSIZE] = { 1, 0 };
-
-	memcpy(NLMSG_DATA(nlh), msg, MAX_MSGSIZE);
-	NETLINK_CB(skb_1).portid = NETLINK_CB(skb_1).dst_group = 0;
-	netlink_unicast(nl_sk, skb_1, pid, MSG_DONTWAIT);
-	return 1;
-}
-
-static inline void nl_data_ready(struct sk_buff *__skb)
-{
-	struct sk_buff *skb = skb_get(__skb);
-	struct nlmsghdr *nlh = nlmsg_hdr(skb);
-
-	pid = nlh->nlmsg_pid;
-	kfree_skb(skb);
-}
-
+#define GF_SPIDEV_NAME "goodix,fingerprint"
+#define GF_DEV_NAME "goodix_fp"
+#define GF_INPUT_NAME "uinput-goodix"
+#define CHRD_DRIVER_NAME "goodix_fp_spi"
 #define NETLINK_TEST 25
-static inline void netlink_init(void)
-{
-	struct netlink_kernel_cfg netlink_cfg;
+#define GF_WAKE_MS 2000
 
-	netlink_cfg.groups = netlink_cfg.flags = 0;
-	netlink_cfg.input = nl_data_ready;
-	netlink_cfg.cb_mutex = NULL;
-	nl_sk = netlink_kernel_create(&init_net, NETLINK_TEST, &netlink_cfg);
+struct gf_dev {
+	struct device *dev;
+	struct kref ref;
+	struct regulator *vreg;
+	int irq_gpio;
+	int rst_gpio;
+	int irq;
+	unsigned int users;
+	bool powered;
+	bool irq_enabled;
+	bool wake_enabled;
+};
+
+static DEFINE_MUTEX(gf_lock);
+static struct gf_dev *sensor;
+static struct class *gf_class;
+static int gf_major;
+static struct sock *nl_sk;
+static u32 gf_portid;
+
+static void nl_data_ready(struct sk_buff *skb)
+{
+	WRITE_ONCE(gf_portid, NETLINK_CB(skb).portid);
 }
 
-static inline void netlink_exit(void)
+static irqreturn_t gf_irq(int irq, void *handle)
 {
-	netlink_kernel_release(nl_sk);
-	nl_sk = NULL;
+	struct gf_dev *gf = handle;
+	struct sk_buff *skb;
+	struct nlmsghdr *nlh;
+	u32 portid = READ_ONCE(gf_portid);
+	const u8 msg[] = { 1, 0 };
+
+	pm_wakeup_event(gf->dev, GF_WAKE_MS);
+	if (!portid)
+		return IRQ_HANDLED;
+
+	skb = nlmsg_new(sizeof(msg), GFP_KERNEL);
+	if (!skb)
+		return IRQ_HANDLED;
+
+	nlh = nlmsg_put(skb, 0, 0, 0, sizeof(msg), 0);
+	if (!nlh) {
+		kfree_skb(skb);
+		return IRQ_HANDLED;
+	}
+
+	memcpy(nlmsg_data(nlh), msg, sizeof(msg));
+	netlink_unicast(nl_sk, skb, portid, MSG_DONTWAIT);
+	return IRQ_HANDLED;
 }
 
-static inline void irq_switch(struct gf_dev *gf_dev, int status)
+static void gf_reset(struct gf_dev *gf)
 {
-	if (status) {
-		if (!gf_dev->irq_enabled) {
-			enable_irq_wake(gf_dev->irq);
-			gf_dev->irq_enabled = 1;
-		}
+	gpio_set_value_cansleep(gf->rst_gpio, 0);
+	usleep_range(3000, 3500);
+	gpio_set_value_cansleep(gf->rst_gpio, 1);
+	usleep_range(3000, 3500);
+}
+
+static void gf_set_irq(struct gf_dev *gf, bool enable)
+{
+	if (gf->irq_enabled == enable)
+		return;
+
+	if (enable) {
+		enable_irq(gf->irq);
+		if (!gf->wake_enabled && !enable_irq_wake(gf->irq))
+			gf->wake_enabled = true;
 	} else {
-		if (gf_dev->irq_enabled) {
-			disable_irq_wake(gf_dev->irq);
-			gf_dev->irq_enabled = 0;
+		if (gf->wake_enabled && !disable_irq_wake(gf->irq))
+			gf->wake_enabled = false;
+		disable_irq(gf->irq);
+	}
+	gf->irq_enabled = enable;
+}
+
+static int gf_set_power(struct gf_dev *gf, bool enable)
+{
+	int ret;
+
+	if (gf->powered == enable)
+		return 0;
+
+	if (enable) {
+		ret = regulator_enable(gf->vreg);
+		if (ret)
+			return ret;
+
+		usleep_range(10000, 11000);
+		gf_reset(gf);
+	} else {
+		bool enabled = gf->irq_enabled;
+
+		gf_set_irq(gf, false);
+		gpio_set_value_cansleep(gf->rst_gpio, 0);
+		ret = regulator_disable(gf->vreg);
+		if (ret) {
+			gf_reset(gf);
+			gf_set_irq(gf, enabled);
+			return ret;
 		}
 	}
+	gf->powered = enable;
+	return 0;
 }
 
-static inline irqreturn_t gf_irq(int irq, void *handle)
+/* Both fingerprint variants use the same pins. Claim them on demand. */
+static int gf_setup(struct gf_dev *gf)
 {
-	return sendnlmsg();
+	int ret;
+
+	ret = gpio_request_one(gf->rst_gpio, GPIOF_OUT_INIT_LOW, "gpio-reset");
+	if (ret)
+		return ret;
+
+	ret = gpio_request_one(gf->irq_gpio, GPIOF_IN, "gpio-irq");
+	if (ret)
+		goto free_reset;
+
+	ret = gf_set_power(gf, true);
+	if (ret)
+		goto free_gpio;
+
+	ret = request_threaded_irq(gf->irq, NULL, gf_irq,
+				   IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+				   "gf", gf);
+	if (ret)
+		goto power_off;
+
+	gf->irq_enabled = true;
+	gf->wake_enabled = !enable_irq_wake(gf->irq);
+	return 0;
+
+power_off:
+	gf_set_power(gf, false);
+free_gpio:
+	gpio_free(gf->irq_gpio);
+free_reset:
+	gpio_free(gf->rst_gpio);
+	return ret;
 }
 
-static inline void gf_setup(struct gf_dev *gf_dev)
+static void gf_cleanup(struct gf_dev *gf)
 {
-	gf_dev->rst_gpio = of_get_named_gpio(gf_dev->spi->dev.of_node,
-		"goodix,gpio-reset", 0);
-	gpio_request(gf_dev->rst_gpio, "gpio-reset");
-	gpio_direction_output(gf_dev->rst_gpio, 1);
-	gf_dev->irq_gpio = of_get_named_gpio(gf_dev->spi->dev.of_node,
-		"goodix,gpio-irq", 0);
-	gpio_request(gf_dev->irq_gpio, "gpio-irq");
-	gpio_direction_input(gf_dev->irq_gpio);
-	gf_dev->irq = gpio_to_irq(gf_dev->irq_gpio);
-	if (request_threaded_irq(gf_dev->irq, NULL, gf_irq,
-			IRQF_TRIGGER_RISING | IRQF_ONESHOT, "gf", gf_dev))
-		irq_switch(gf_dev, 1);
-	gf_dev->vreg = regulator_get(&gf_dev->spi->dev, "fp_vdd_vreg");
-	if (!regulator_is_enabled(gf_dev->vreg)) {
-		regulator_set_load(gf_dev->vreg, 100000);
-		if (regulator_enable(gf_dev->vreg))
-			return;
-	}
-	return;
-}
-
-static inline void gf_cleanup(struct gf_dev *gf_dev)
-{
-	if (gf_dev->irq_enabled) {
-		irq_switch(gf_dev, 0);
-		free_irq(gf_dev->irq, gf_dev);
-	}
-	if (gpio_is_valid(gf_dev->irq_gpio))
-		gpio_free(gf_dev->irq_gpio);
-	if (gpio_is_valid(gf_dev->rst_gpio))
-		gpio_free(gf_dev->rst_gpio);
-	if (regulator_is_enabled(gf_dev->vreg)) {
-		regulator_disable(gf_dev->vreg);
-		regulator_put(gf_dev->vreg);
-		gf_dev->vreg = NULL;
-	}
-}
-
-static inline void gpio_reset(struct gf_dev *gf_dev)
-{
-	gpio_direction_output(gf_dev->rst_gpio, 1);
-	gpio_set_value(gf_dev->rst_gpio, 0);
-	mdelay(3);
-	gpio_set_value(gf_dev->rst_gpio, 1);
-	mdelay(3);
+	gf_set_irq(gf, false);
+	if (gf->wake_enabled)
+		disable_irq_wake(gf->irq);
+	free_irq(gf->irq, gf);
+	if (gf_set_power(gf, false))
+		dev_warn(gf->dev, "Failed to release fingerprint supply\n");
+	gpio_free(gf->irq_gpio);
+	gpio_free(gf->rst_gpio);
 }
 
 #define GF_IOC_MAGIC 'g'
-#define GF_IOC_INIT _IOR(GF_IOC_MAGIC, 0, uint8_t)
+#define GF_IOC_INIT _IOR(GF_IOC_MAGIC, 0, u8)
 #define GF_IOC_RESET _IO(GF_IOC_MAGIC, 2)
 #define GF_IOC_ENABLE_IRQ _IO(GF_IOC_MAGIC, 3)
 #define GF_IOC_DISABLE_IRQ _IO(GF_IOC_MAGIC, 4)
+#define GF_IOC_ENABLE_POWER _IO(GF_IOC_MAGIC, 7)
+#define GF_IOC_DISABLE_POWER _IO(GF_IOC_MAGIC, 8)
 
-static inline long gf_ioctl(struct file *filp, unsigned int cmd,
-			unsigned long arg)
+static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	struct gf_dev *gf_dev = &gf;
-	u8 netlink_route = NETLINK_TEST;
+	struct gf_dev *gf = filp->private_data;
+	int ret = 0;
+
+	mutex_lock(&gf_lock);
+	if (gf != sensor) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	switch (cmd) {
 	case GF_IOC_INIT:
-		if (copy_to_user((void __user *)arg, (void *)&netlink_route, sizeof(u8)))
-			break;
+		ret = put_user(NETLINK_TEST, (u8 __user *)arg);
 		break;
 	case GF_IOC_DISABLE_IRQ:
-		irq_switch(gf_dev, 0);
+		gf_set_irq(gf, false);
 		break;
 	case GF_IOC_ENABLE_IRQ:
-		irq_switch(gf_dev, 1);
+		if (!gf->powered)
+			ret = -EHOSTDOWN;
+		else
+			gf_set_irq(gf, true);
 		break;
 	case GF_IOC_RESET:
-		gpio_reset(gf_dev);
+		if (!gf->powered)
+			ret = -EHOSTDOWN;
+		else
+			gf_reset(gf);
+		break;
+	case GF_IOC_ENABLE_POWER:
+	case GF_IOC_DISABLE_POWER:
+		ret = gf_set_power(gf, cmd == GF_IOC_ENABLE_POWER);
 		break;
 	default:
+		/* Keep the vendor TEE's optional commands as no-ops. */
 		break;
 	}
-	return 0;
+out:
+	mutex_unlock(&gf_lock);
+	return ret;
 }
 
-static DEFINE_MUTEX(gf_lock);
-static inline int gf_open(struct inode *inode, struct file *filp)
+static void gf_free(struct kref *ref)
 {
-	struct gf_dev *gf_dev = &gf;
-
-	mutex_lock(&gf_lock);
-	filp->private_data = gf_dev;
-	nonseekable_open(inode, filp);
-	gf_setup(gf_dev);
-	gpio_reset(gf_dev);
-	mutex_unlock(&gf_lock);
-
-	return 0;
+	kfree(container_of(ref, struct gf_dev, ref));
 }
 
-static inline int gf_release(struct inode *inode, struct file *filp)
+static int gf_open(struct inode *inode, struct file *filp)
 {
-	struct gf_dev *gf_dev = &gf;
+	int ret = -ENODEV;
 
 	mutex_lock(&gf_lock);
-	gf_dev = filp->private_data;
-	filp->private_data = NULL;
-	gf_cleanup(gf_dev);
-	mutex_unlock(&gf_lock);
+	if (!sensor || iminor(inode))
+		goto out;
 
+	if (!sensor->users) {
+		ret = gf_setup(sensor);
+		if (ret)
+			goto out;
+	}
+	kref_get(&sensor->ref);
+	sensor->users++;
+	filp->private_data = sensor;
+	ret = nonseekable_open(inode, filp);
+out:
+	mutex_unlock(&gf_lock);
+	return ret;
+}
+
+static int gf_release(struct inode *inode, struct file *filp)
+{
+	struct gf_dev *gf = filp->private_data;
+
+	mutex_lock(&gf_lock);
+	if (!--gf->users && gf == sensor)
+		gf_cleanup(gf);
+	mutex_unlock(&gf_lock);
+	kref_put(&gf->ref, gf_free);
 	return 0;
 }
 
 static const struct file_operations gf_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = gf_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 	.open = gf_open,
 	.release = gf_release,
 };
 
-static struct class *gf_class;
-#define N_SPI_MINORS 256
-static DECLARE_BITMAP(minors, N_SPI_MINORS);
-static LIST_HEAD(device_list);
-static int SPIDEV_MAJOR;
-
-#define GF_SPIDEV_NAME "goodix,fingerprint"
-#define GF_DEV_NAME "goodix_fp"
-#define GF_INPUT_NAME "uinput-goodix"
-
-static inline int gf_probe(struct platform_device *pdev)
+static int gf_probe(struct platform_device *pdev)
 {
-	struct gf_dev *gf_dev = &gf;
-	unsigned long minor = find_first_zero_bit(minors, N_SPI_MINORS);
+	struct device *dev = &pdev->dev;
+	struct input_dev *input;
+	struct device *node;
+	struct gf_dev *gf;
+	int ret;
 
-	INIT_LIST_HEAD(&gf_dev->device_entry);
-	gf_dev->spi = pdev;
-	gf_dev->irq_gpio = gf_dev->rst_gpio = -EINVAL;
-	gf_dev->devt = MKDEV(SPIDEV_MAJOR, minor);
-	mutex_lock(&gf_lock);
-	device_create(gf_class, &gf_dev->spi->dev, gf_dev->devt, gf_dev,
-					GF_DEV_NAME);
-	set_bit(minor, minors);
-	list_add(&gf_dev->device_entry, &device_list);
-	mutex_unlock(&gf_lock);
-	gf_dev->input = input_allocate_device();
-	gf_dev->input->name = GF_INPUT_NAME;
+	gf = kzalloc(sizeof(*gf), GFP_KERNEL);
+	if (!gf)
+		return -ENOMEM;
 
-	return input_register_device(gf_dev->input);
-}
-
-static inline int gf_remove(struct platform_device *pdev)
-{
-	struct gf_dev *gf_dev = &gf;
-
-	if (gf_dev->input) {
-		input_unregister_device(gf_dev->input);
-		input_free_device(gf_dev->input);
+	gf->dev = dev;
+	kref_init(&gf->ref);
+	ret = of_get_named_gpio(dev->of_node, "goodix,gpio-reset", 0);
+	if (ret < 0)
+		goto free_dev;
+	gf->rst_gpio = ret;
+	ret = of_get_named_gpio(dev->of_node, "goodix,gpio-irq", 0);
+	if (ret < 0)
+		goto free_dev;
+	gf->irq_gpio = ret;
+	ret = gpio_to_irq(gf->irq_gpio);
+	if (ret < 0)
+		goto free_dev;
+	gf->irq = ret;
+	gf->vreg = devm_regulator_get(dev, "fp_vdd_vreg");
+	if (IS_ERR(gf->vreg)) {
+		ret = PTR_ERR(gf->vreg);
+		goto free_dev;
 	}
 
-	mutex_lock(&gf_lock);
-	list_del(&gf_dev->device_entry);
-	clear_bit(MINOR(gf_dev->devt), minors);
-	device_destroy(gf_class, gf_dev->devt);
-	mutex_unlock(&gf_lock);
+	ret = regulator_set_load(gf->vreg, 100000);
+	if (ret < 0)
+		dev_dbg(dev, "Supply load vote unavailable: %d\n", ret);
 
+	input = devm_input_allocate_device(dev);
+	if (!input) {
+		ret = -ENOMEM;
+		goto free_dev;
+	}
+	input->name = GF_INPUT_NAME;
+	ret = input_register_device(input);
+	if (ret)
+		goto free_dev;
+
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		goto free_dev;
+
+	mutex_lock(&gf_lock);
+	node = device_create(gf_class, dev, MKDEV(gf_major, 0), gf, GF_DEV_NAME);
+	if (IS_ERR(node)) {
+		mutex_unlock(&gf_lock);
+		device_init_wakeup(dev, false);
+		ret = PTR_ERR(node);
+		goto free_dev;
+	}
+	sensor = gf;
+	mutex_unlock(&gf_lock);
+	return 0;
+
+free_dev:
+	kref_put(&gf->ref, gf_free);
+	return ret;
+}
+
+static int gf_remove(struct platform_device *pdev)
+{
+	struct gf_dev *gf;
+
+	mutex_lock(&gf_lock);
+	gf = sensor;
+	sensor = NULL;
+	if (gf->users)
+		gf_cleanup(gf);
+	device_destroy(gf_class, MKDEV(gf_major, 0));
+	mutex_unlock(&gf_lock);
+	device_init_wakeup(&pdev->dev, false);
+	kref_put(&gf->ref, gf_free);
 	return 0;
 }
 
@@ -270,34 +377,50 @@ static const struct of_device_id gx_match_table[] = {
 static struct platform_driver gf_driver = {
 	.driver = {
 		.name = GF_DEV_NAME,
-		.owner = THIS_MODULE,
 		.of_match_table = gx_match_table,
 	},
 	.probe = gf_probe,
 	.remove = gf_remove,
 };
 
-#define CHRD_DRIVER_NAME "goodix_fp_spi"
-#define CLASS_NAME "goodix_fp"
-static inline int __init gf_init(void)
+static int __init gf_init(void)
 {
-	int status = register_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME, &gf_fops);
+	struct netlink_kernel_cfg cfg = { .input = nl_data_ready };
+	int ret;
 
-	SPIDEV_MAJOR = status;
-	gf_class = class_create(THIS_MODULE, CLASS_NAME);
-	platform_driver_register(&gf_driver);
-	netlink_init();
+	gf_major = register_chrdev(0, CHRD_DRIVER_NAME, &gf_fops);
+	if (gf_major < 0)
+		return gf_major;
 
-	return 0;
+	gf_class = class_create(THIS_MODULE, GF_DEV_NAME);
+	if (IS_ERR(gf_class)) {
+		ret = PTR_ERR(gf_class);
+		goto unregister_chrdev;
+	}
+	nl_sk = netlink_kernel_create(&init_net, NETLINK_TEST, &cfg);
+	if (!nl_sk) {
+		ret = -ENOMEM;
+		goto destroy_class;
+	}
+	ret = platform_driver_register(&gf_driver);
+	if (!ret)
+		return 0;
+
+	netlink_kernel_release(nl_sk);
+destroy_class:
+	class_destroy(gf_class);
+unregister_chrdev:
+	unregister_chrdev(gf_major, CHRD_DRIVER_NAME);
+	return ret;
 }
 module_init(gf_init);
 
-static inline void __exit gf_exit(void)
+static void __exit gf_exit(void)
 {
-	netlink_exit();
 	platform_driver_unregister(&gf_driver);
+	netlink_kernel_release(nl_sk);
 	class_destroy(gf_class);
-	unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+	unregister_chrdev(gf_major, CHRD_DRIVER_NAME);
 }
 module_exit(gf_exit);
 
