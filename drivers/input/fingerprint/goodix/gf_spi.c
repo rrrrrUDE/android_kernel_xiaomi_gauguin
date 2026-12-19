@@ -5,6 +5,7 @@
  * Copyright (C) 2022 Jebaitedneko <Jebaitedneko@gmail.com>
  */
 
+#include <drm/drm_panel.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -33,7 +34,13 @@
 #define NETLINK_TEST 25
 #define GF_WAKE_MS 2000
 
+#define GF_NET_EVENT_IRQ 1
+#define GF_NET_EVENT_FB_BLACK 2
+#define GF_NET_EVENT_FB_UNBLACK 3
+
 struct gf_dev {
+	struct notifier_block notifier;
+	struct drm_panel *panel;
 	struct device *dev;
 	struct kref ref;
 	struct regulator *vreg;
@@ -58,31 +65,90 @@ static void nl_data_ready(struct sk_buff *skb)
 	WRITE_ONCE(gf_portid, NETLINK_CB(skb).portid);
 }
 
-static irqreturn_t gf_irq(int irq, void *handle)
+static void gf_notify(u8 event)
 {
-	struct gf_dev *gf = handle;
 	struct sk_buff *skb;
 	struct nlmsghdr *nlh;
 	u32 portid = READ_ONCE(gf_portid);
-	const u8 msg[] = { 1, 0 };
+	const u8 msg[] = { event, 0 };
 
-	pm_wakeup_event(gf->dev, GF_WAKE_MS);
 	if (!portid)
-		return IRQ_HANDLED;
+		return;
 
 	skb = nlmsg_new(sizeof(msg), GFP_KERNEL);
 	if (!skb)
-		return IRQ_HANDLED;
+		return;
 
 	nlh = nlmsg_put(skb, 0, 0, 0, sizeof(msg), 0);
 	if (!nlh) {
 		kfree_skb(skb);
-		return IRQ_HANDLED;
+		return;
 	}
 
 	memcpy(nlmsg_data(nlh), msg, sizeof(msg));
 	netlink_unicast(nl_sk, skb, portid, MSG_DONTWAIT);
+}
+
+static irqreturn_t gf_irq(int irq, void *handle)
+{
+	struct gf_dev *gf = handle;
+
+	pm_wakeup_event(gf->dev, GF_WAKE_MS);
+	gf_notify(GF_NET_EVENT_IRQ);
 	return IRQ_HANDLED;
+}
+
+static int gf_panel_event(struct notifier_block *nb, unsigned long event,
+			  void *data)
+{
+	struct drm_panel_notifier *ev = data;
+	struct gf_dev *gf = container_of(nb, struct gf_dev, notifier);
+
+	if (event != DRM_PANEL_EVENT_BLANK || !ev || !ev->data ||
+	    !READ_ONCE(gf->powered))
+		return NOTIFY_DONE;
+
+	switch (*(int *)ev->data) {
+	case DRM_PANEL_BLANK_POWERDOWN:
+		gf_notify(GF_NET_EVENT_FB_BLACK);
+		break;
+	case DRM_PANEL_BLANK_UNBLANK:
+		gf_notify(GF_NET_EVENT_FB_UNBLACK);
+		break;
+	default:
+		return NOTIFY_DONE;
+	}
+
+	return NOTIFY_OK;
+}
+
+static void gf_register_panel(struct gf_dev *gf)
+{
+	struct device_node *np, *node;
+	struct drm_panel *panel;
+	int count, i;
+
+	/* Both gauguin DTs list the candidate panels on the MSM notifier. */
+	np = of_find_compatible_node(NULL, NULL, "qcom,msm-notifier");
+	if (!np)
+		return;
+
+	gf->notifier.notifier_call = gf_panel_event;
+	count = of_count_phandle_with_args(np, "panel", NULL);
+	for (i = 0; i < count; i++) {
+		node = of_parse_phandle(np, "panel", i);
+		if (!node)
+			continue;
+		panel = of_drm_find_panel(node);
+		of_node_put(node);
+		if (IS_ERR_OR_NULL(panel))
+			continue;
+
+		if (!drm_panel_notifier_register(panel, &gf->notifier))
+			gf->panel = panel;
+		break;
+	}
+	of_node_put(np);
 }
 
 static void gf_reset(struct gf_dev *gf)
@@ -136,7 +202,7 @@ static int gf_set_power(struct gf_dev *gf, bool enable)
 			return ret;
 		}
 	}
-	gf->powered = enable;
+	WRITE_ONCE(gf->powered, enable);
 	return 0;
 }
 
@@ -165,6 +231,8 @@ static int gf_setup(struct gf_dev *gf)
 
 	gf->irq_enabled = true;
 	gf->wake_enabled = !enable_irq_wake(gf->irq);
+	if (IS_REACHABLE(CONFIG_DRM_PANEL))
+		gf_register_panel(gf);
 	return 0;
 
 power_off:
@@ -178,6 +246,10 @@ free_reset:
 
 static void gf_cleanup(struct gf_dev *gf)
 {
+	if (IS_REACHABLE(CONFIG_DRM_PANEL) && gf->panel) {
+		drm_panel_notifier_unregister(gf->panel, &gf->notifier);
+		gf->panel = NULL;
+	}
 	gf_set_irq(gf, false);
 	if (gf->wake_enabled)
 		disable_irq_wake(gf->irq);
