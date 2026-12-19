@@ -95,6 +95,10 @@ struct fpc1020_data {
 	//struct regulator *vreg[ARRAY_SIZE(vreg_conf)];
 
 	struct wakeup_source *ttw_wl;
+	/* The GPIO mutex may be held while waiting for the threaded IRQ. */
+	struct mutex wake_lock;
+	u64 wake_irqs;
+	u64 wake_snapshot;
 	struct wakeup_source screen_wl;
 	int irq_gpio;
 	int rst_gpio;
@@ -674,6 +678,30 @@ static ssize_t wakeup_enable_set(struct device *dev,
 
 static DEVICE_ATTR(wakeup_enable, S_IWUSR, NULL, wakeup_enable_set);
 
+static ssize_t handle_wakelock_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct fpc1020_data *fpc = dev_get_drvdata(dev);
+	ssize_t ret = count;
+
+	mutex_lock(&fpc->wake_lock);
+	if (sysfs_streq(buf, "start_irqs_received_counter")) {
+		fpc->wake_snapshot = fpc->wake_irqs;
+	} else if (sysfs_streq(buf, "release_wakelock_with_verification")) {
+		if (fpc->wake_snapshot == fpc->wake_irqs)
+			__pm_relax(fpc->ttw_wl);
+	} else if (sysfs_streq(buf, "release_wakelock")) {
+		__pm_relax(fpc->ttw_wl);
+	} else {
+		ret = -EINVAL;
+	}
+	mutex_unlock(&fpc->wake_lock);
+
+	return ret;
+}
+static DEVICE_ATTR_WO(handle_wakelock);
+
 /**
  * sysf node to check the interrupt status of the sensor, the interrupt
  * handler should perform sysf_notify to allow userland to poll the node.
@@ -745,6 +773,7 @@ static struct attribute *attributes[] = {
 	&dev_attr_regulator_enable.attr,
 	&dev_attr_hw_reset.attr,
 	&dev_attr_wakeup_enable.attr,
+	&dev_attr_handle_wakelock.attr,
 	&dev_attr_clk_enable.attr,
 	&dev_attr_irq_enable.attr,
 	&dev_attr_irq.attr,
@@ -763,7 +792,10 @@ static irqreturn_t fpc1020_irq_handler(int irq, void *handle)
 	dev_dbg(fpc1020->dev, "%s\n", __func__);
 
 	if (atomic_read(&fpc1020->wakeup_enabled)) {
+		mutex_lock(&fpc1020->wake_lock);
+		fpc1020->wake_irqs++;
 		__pm_wakeup_event(fpc1020->ttw_wl, FPC_TTW_HOLD_TIME);
+		mutex_unlock(&fpc1020->wake_lock);
 	}
 
 	sysfs_notify(&fpc1020->dev->kobj, NULL, dev_attr_irq.attr.name);
@@ -867,10 +899,13 @@ static int fpc1020_probe(struct platform_device *pdev)
 	}
 */
 	mutex_init(&fpc1020->lock);
+	mutex_init(&fpc1020->wake_lock);
 
 	fpc1020->ttw_wl = wakeup_source_register(dev, "fpc_ttw_wl");
-	if (!fpc1020->ttw_wl)
-		return -ENOMEM;
+	if (!fpc1020->ttw_wl) {
+		rc = -ENOMEM;
+		goto disable_wakeup;
+	}
 
 	fpc1020->input_handler.filter = input_filter;
 	fpc1020->input_handler.connect = input_connect;
@@ -880,21 +915,16 @@ static int fpc1020_probe(struct platform_device *pdev)
 	rc = input_register_handler(&fpc1020->input_handler);
 	if (rc) {
 		dev_err(dev, "failed to register key handler\n");
-		goto exit;
-	}
-
-	rc = sysfs_create_group(&dev->kobj, &attribute_group);
-	if (rc) {
-		dev_err(dev, "fpc could not create sysfs\n");
-		goto exit;
+		goto unregister_wakeup;
 	}
 
 	rc = reset_gpio_res(fpc1020);
-	if (rc) {
-		dev_err(dev, "fpc %s: could not initialize GPIOs No.!\n",
-			__func__);
-		goto exit;
-	}
+	if (rc)
+		goto unregister_handler;
+
+	rc = sysfs_create_group(&dev->kobj, &attribute_group);
+	if (rc)
+		goto unregister_handler;
 
 	if (of_property_read_bool(dev->of_node, "fpc,enable-on-boot")) {
 		dev_info(dev, "Enabling hardware\n");
@@ -908,8 +938,14 @@ static int fpc1020_probe(struct platform_device *pdev)
 	else
 		dev_info(dev, "%s: GPIO 17 wake set success!\n", __func__);
 
-	dev_info(dev, "%s: ok\n", __func__);
+	return 0;
 
+unregister_handler:
+	input_unregister_handler(&fpc1020->input_handler);
+unregister_wakeup:
+	wakeup_source_unregister(fpc1020->ttw_wl);
+disable_wakeup:
+	device_init_wakeup(dev, false);
 exit:
 	dev_info(dev, "fpc %s <---: exit!\n", __func__);
 	return rc;
@@ -919,9 +955,12 @@ static int fpc1020_remove(struct platform_device *pdev)
 {
 	struct fpc1020_data *fpc1020 = platform_get_drvdata(pdev);
 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
+	input_unregister_handler(&fpc1020->input_handler);
+	request_vreg_gpio(fpc1020, false);
+	mutex_destroy(&fpc1020->wake_lock);
 	mutex_destroy(&fpc1020->lock);
 	wakeup_source_unregister(fpc1020->ttw_wl);
-	(void)reset_gpio_res(fpc1020);
+	device_init_wakeup(&pdev->dev, false);
 	//unregister_hw_component_info(HWMON_CONPONENT_NAME);
 	/*
 	   (void)vreg_setup(fpc1020, "vdd_io", false);
