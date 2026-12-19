@@ -92,11 +92,37 @@ const uint16_t gesture_key_array[] = {
 	KEY_POWER,  //GESTURE_SLIDE_RIGHT
 };
 
+int nvt_get_double_tap(struct nvt_ts_data *data)
+{
+	if (data->gesture_command_delayed >= 0)
+		return data->gesture_command_delayed;
+	return data->db_wakeup;
+}
+
+void nvt_set_double_tap(struct nvt_ts_data *data, bool enable)
+{
+	/* Keep the wake IRQ policy stable until the display resumes. */
+	if (data->ic_state == NVT_IC_SUSPEND_IN ||
+	    data->ic_state == NVT_IC_SUSPEND_OUT ||
+	    data->ic_state == NVT_IC_RESUME_IN) {
+		data->gesture_command_delayed = enable;
+		return;
+	}
+
+	data->db_wakeup = enable;
+	dsi_panel_doubleclick_enable(enable);
+}
+
 #ifdef CONFIG_TOUCHSCREEN_COMMON
 static ssize_t double_tap_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
-	return sprintf(buf, "%d\n", ts->db_wakeup);
+	int value;
+
+	mutex_lock(&ts->lock);
+	value = nvt_get_double_tap(ts);
+	mutex_unlock(&ts->lock);
+	return sprintf(buf, "%d\n", value);
 }
 
 static ssize_t double_tap_store(struct kobject *kobj,
@@ -108,7 +134,9 @@ static ssize_t double_tap_store(struct kobject *kobj,
 	if (rc)
 		return -EINVAL;
 
-	ts->db_wakeup = !!val;
+	mutex_lock(&ts->lock);
+	nvt_set_double_tap(ts, !!val);
+	mutex_unlock(&ts->lock);
 	return count;
 }
 
@@ -1644,18 +1672,6 @@ err_pinctrl_get:
 	return retval;
 }
 
-static void nvt_switch_mode_work(struct work_struct *work)
-{
-	NVT_LOG("%s double click wakeup", ts->db_wakeup ? "ENABLE" : "DISABLE");
-	if (ts->ic_state <= NVT_IC_SUSPEND_OUT && ts->ic_state != NVT_IC_INIT ) {
-		ts->gesture_command_delayed = ts->db_wakeup;
-		NVT_ERR("Panel off, don't set dbclick gesture flag util panel on");
-		ts->db_wakeup = 0;
-	} else  if (ts->ic_state >= NVT_IC_RESUME_IN){
-		dsi_panel_doubleclick_enable(!!ts->db_wakeup);
-	}
-}
-
 static void nvt_resume_work(struct work_struct *work)
 {
 	struct nvt_ts_data *ts_core = container_of(work, struct nvt_ts_data, resume_work);
@@ -1946,8 +1962,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		}
 	}
 
-	INIT_WORK(&ts->switch_mode_work, nvt_switch_mode_work);
-
 	pm_stay_awake(&client->dev);
 	nvt_lockdown_wq = alloc_workqueue("nvt_lockdown_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
 	if (!nvt_lockdown_wq) {
@@ -2028,8 +2042,11 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 
 	nvt_cmds_panel_info();
-
 	bTouchIsAwake = 1;
+	ret = nvt_mi_register(ts);
+	if (ret)
+		dev_warn(&client->dev, "Xiaomi touch unavailable: %d\n", ret);
+
 	NVT_LOG("end\n");
 
 	nvt_irq_enable(true);
@@ -2112,9 +2129,11 @@ return:
 static int32_t nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
+	nvt_mi_unregister();
 
 	if (active_panel)
 		drm_panel_notifier_unregister(active_panel, &ts->drm_notif);
+	destroy_workqueue(ts->event_wq);
 #if NVT_TOUCH_EXT_PROC
 	nvt_extra_proc_deinit();
 #endif
@@ -2137,6 +2156,9 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 		destroy_workqueue(nvt_fwu_wq);
 		nvt_fwu_wq = NULL;
 	}
+	cancel_delayed_work_sync(&ts->nvt_lockdown_work);
+	destroy_workqueue(nvt_lockdown_wq);
+	nvt_lockdown_wq = NULL;
 #endif
 
 #if WAKEUP_GESTURE
@@ -2157,6 +2179,7 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 	}
 
 	spi_set_drvdata(client, NULL);
+	kfree(ts->xbuf);
 
 	if (ts) {
 		kfree(ts);
@@ -2169,6 +2192,7 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
+	nvt_mi_unregister();
 
 	nvt_irq_enable(false);
 
@@ -2214,7 +2238,9 @@ static int32_t nvt_ts_suspend(struct device *dev)
 		return 0;
 	}
 	pm_stay_awake(dev);
+	mutex_lock(&ts->lock);
 	ts->ic_state = NVT_IC_SUSPEND_IN;
+	mutex_unlock(&ts->lock);
 
 #if NVT_TOUCH_ESD_PROTECT
 	NVT_LOG("cancel delayed work sync\n");
@@ -2276,10 +2302,9 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	input_sync(ts->input_dev);
 
 	msleep(50);
-	if (likely(ts->ic_state == NVT_IC_SUSPEND_IN))
-		ts->ic_state = NVT_IC_SUSPEND_OUT;
-	else
-		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
+	mutex_lock(&ts->lock);
+	ts->ic_state = NVT_IC_SUSPEND_OUT;
+	mutex_unlock(&ts->lock);
 	NVT_LOG("end\n");
 	pm_relax(dev);
 	return 0;
@@ -2323,9 +2348,8 @@ static int32_t nvt_ts_resume(struct device *dev)
 		goto Exit;
 	}
 
-	ts->ic_state = NVT_IC_RESUME_IN;
-
 	mutex_lock(&ts->lock);
+	ts->ic_state = NVT_IC_RESUME_IN;
 	NVT_LOG("start\n");
 
 	/* please make sure display reset(RESX) sequence and mipi dsi cmds sent before this */
@@ -2356,19 +2380,13 @@ static int32_t nvt_ts_resume(struct device *dev)
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
 	bTouchIsAwake = 1;
-	mutex_unlock(&ts->lock);
-	dsi_panel_doubleclick_enable(!!ts->db_wakeup);/*if true, dbclick work until next suspend*/
-	if (likely(ts->ic_state == NVT_IC_RESUME_IN))
-		ts->ic_state = NVT_IC_RESUME_OUT;
-	else
-		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
-
-	if (ts->gesture_command_delayed >= 0){
+	ts->ic_state = NVT_IC_RESUME_OUT;
+	if (ts->gesture_command_delayed >= 0) {
 		ts->db_wakeup = ts->gesture_command_delayed;
 		ts->gesture_command_delayed = -1;
-		NVT_LOG("execute delayed command, set double click wakeup %d\n", ts->db_wakeup);
-		dsi_panel_doubleclick_enable(!!ts->db_wakeup);
 	}
+	dsi_panel_doubleclick_enable(!!ts->db_wakeup);
+	mutex_unlock(&ts->lock);
 Exit:
 	if (ts->dev_pm_suspend)
 		pm_relax(dev);

@@ -9,3 +9,10 @@ config TOUCHSCREEN_NT36xxx_HOSTDL_SPI
 	  to your system by SPI bus.
 
 	  If unsure, say N.
+
+config TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	bool "Xiaomi touch controls for NT36672C"
+	depends on TOUCHSCREEN_NT36xxx_HOSTDL_SPI && OF
+	help
+	  Provide the Xiaomi touch HAL interface on devices with an
+	  enabled xiaomi-touch node, including double tap and edge filtering.

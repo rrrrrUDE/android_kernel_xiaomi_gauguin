@@ -1124,6 +1124,9 @@ int32_t nvt_update_firmware(const char *firmware_name)
 		NVT_ERR("nvt_get_fw_info failed. (%d)\n", ret);
 	}
 
+	if (!ret)
+		nvt_restore_modes(ts);
+
 download_fail:
 	if (!IS_ERR_OR_NULL(bin_map)) {
 		kfree(bin_map);

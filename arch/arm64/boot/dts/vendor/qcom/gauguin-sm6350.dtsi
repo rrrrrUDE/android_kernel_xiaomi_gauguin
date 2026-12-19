@@ -700,7 +700,7 @@
 
 	xiaomi_touch {
 		compatible = "xiaomi-touch";
-		status = "disabled";
+		status = "okay";
 		touch,name = "xiaomi-touch";
 	};
 

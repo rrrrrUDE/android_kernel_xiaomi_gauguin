@@ -113,7 +113,10 @@ struct nvt_ts_data {
 	struct input_dev *input_dev;
 	struct delayed_work nvt_fwu_work;
 	struct delayed_work nvt_lockdown_work;
-	struct work_struct switch_mode_work;
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	unsigned long mi_programmed;
+	u8 mi_values[15];
+#endif
 	uint16_t addr;
 	int8_t phys[32];
 	struct notifier_block drm_notif;
@@ -224,4 +227,17 @@ void nvt_match_fw(void);
 extern void nvt_esd_check_enable(uint8_t enable);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 extern int panel_is_tianma;
+
+int nvt_get_double_tap(struct nvt_ts_data *data);
+void nvt_set_double_tap(struct nvt_ts_data *data, bool enable);
+
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+int nvt_mi_register(struct nvt_ts_data *data);
+void nvt_mi_unregister(void);
+void nvt_restore_modes(struct nvt_ts_data *data);
+#else
+static inline int nvt_mi_register(struct nvt_ts_data *data) { return 0; }
+static inline void nvt_mi_unregister(void) {}
+static inline void nvt_restore_modes(struct nvt_ts_data *data) {}
+#endif
 #endif /* _LINUX_NVT_TOUCH_H */
