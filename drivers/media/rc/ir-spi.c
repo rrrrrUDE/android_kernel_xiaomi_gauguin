@@ -6,11 +6,15 @@
 
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/kref.h>
+#include <linux/lirc.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_gpio.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
+#include <linux/uaccess.h>
 #include <media/rc-core.h>
 
 #define IR_SPI_DRIVER_NAME		"ir-spi"
@@ -30,6 +34,25 @@ struct ir_spi_data {
 	struct spi_device *spi;
 	struct regulator *regulator;
 };
+
+static int ir_spi_send(struct ir_spi_data *idata, struct spi_transfer *xfer)
+{
+	int ret;
+
+	if (idata->regulator) {
+		ret = regulator_enable(idata->regulator);
+		if (ret)
+			return ret;
+	}
+
+	ret = spi_sync_transfer(idata->spi, xfer, 1);
+	if (ret)
+		dev_err(&idata->spi->dev, "unable to deliver the signal\n");
+
+	if (idata->regulator)
+		regulator_disable(idata->regulator);
+	return ret;
+}
 
 static int ir_spi_tx(struct rc_dev *dev,
 		     unsigned int *buffer, unsigned int count)
@@ -67,18 +90,158 @@ static int ir_spi_tx(struct rc_dev *dev,
 	xfer.len = len * sizeof(*idata->tx_buf);
 	xfer.tx_buf = idata->tx_buf;
 
-	ret = regulator_enable(idata->regulator);
-	if (ret)
-		return ret;
-
-	ret = spi_sync_transfer(idata->spi, &xfer, 1);
-	if (ret)
-		dev_err(&idata->spi->dev, "unable to deliver the signal\n");
-
-	regulator_disable(idata->regulator);
-
+	ret = ir_spi_send(idata, &xfer);
 	return ret ? ret : count;
 }
+
+#ifdef CONFIG_IR_SPI_XIAOMI
+/* The Xiaomi HAL supplies carrier-modulated, 32-bit SPI words. */
+#define IR_SPI_XIAOMI_HZ	1920000
+#define IR_SPI_XIAOMI_MAX	150000
+
+struct ir_spi_raw {
+	struct miscdevice misc;
+	struct mutex lock;
+	struct kref ref;
+	struct ir_spi_data *idata;
+};
+
+struct ir_spi_file {
+	struct ir_spi_raw *raw;
+	u32 length;
+};
+
+static void ir_spi_raw_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct ir_spi_raw, ref));
+}
+
+static int ir_spi_raw_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct ir_spi_file *ctx;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	ctx->raw = container_of(misc, struct ir_spi_raw, misc);
+	kref_get(&ctx->raw->ref);
+	file->private_data = ctx;
+	return nonseekable_open(inode, file);
+}
+
+static int ir_spi_raw_release(struct inode *inode, struct file *file)
+{
+	struct ir_spi_file *ctx = file->private_data;
+
+	kref_put(&ctx->raw->ref, ir_spi_raw_free);
+	kfree(ctx);
+	return 0;
+}
+
+static long ir_spi_raw_ioctl(struct file *file, unsigned int cmd,
+			     unsigned long arg)
+{
+	struct ir_spi_file *ctx = file->private_data;
+	u32 length;
+
+	/* The vendor ABI uses this command to set the next frame size. */
+	if (cmd != LIRC_SET_SEND_MODE)
+		return -ENOTTY;
+	if (get_user(length, (u32 __user *)arg))
+		return -EFAULT;
+	if (length > IR_SPI_XIAOMI_MAX || length % sizeof(u32))
+		return -EINVAL;
+
+	WRITE_ONCE(ctx->length, length);
+	return 0;
+}
+
+static ssize_t ir_spi_raw_write(struct file *file, const char __user *buf,
+				size_t count, loff_t *pos)
+{
+	struct ir_spi_file *ctx = file->private_data;
+	struct ir_spi_raw *raw = ctx->raw;
+	struct spi_transfer xfer = {
+		.speed_hz = IR_SPI_XIAOMI_HZ,
+		.bits_per_word = 32,
+	};
+	u32 length = READ_ONCE(ctx->length);
+	int ret = -ENODEV;
+	void *tx;
+
+	if (!count)
+		return 0;
+	if (count > IR_SPI_XIAOMI_MAX || count % sizeof(u32) ||
+	    (length && length != count))
+		return -EINVAL;
+
+	tx = memdup_user(buf, count);
+	if (IS_ERR(tx))
+		return PTR_ERR(tx);
+
+	xfer.tx_buf = tx;
+	xfer.len = count;
+	mutex_lock(&raw->lock);
+	if (raw->idata)
+		ret = ir_spi_send(raw->idata, &xfer);
+	mutex_unlock(&raw->lock);
+	kfree(tx);
+	return ret ? ret : count;
+}
+
+static const struct file_operations ir_spi_raw_fops = {
+	.owner = THIS_MODULE,
+	.open = ir_spi_raw_open,
+	.release = ir_spi_raw_release,
+	.write = ir_spi_raw_write,
+	.unlocked_ioctl = ir_spi_raw_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.llseek = no_llseek,
+};
+
+static int ir_spi_raw_register(struct ir_spi_data *idata)
+{
+	struct ir_spi_raw *raw;
+	int ret;
+
+	raw = kzalloc(sizeof(*raw), GFP_KERNEL);
+	if (!raw)
+		return -ENOMEM;
+
+	mutex_init(&raw->lock);
+	kref_init(&raw->ref);
+	raw->idata = idata;
+	raw->misc.minor = MISC_DYNAMIC_MINOR;
+	raw->misc.name = "ir_spi";
+	raw->misc.parent = &idata->spi->dev;
+	raw->misc.fops = &ir_spi_raw_fops;
+	raw->misc.mode = 0660;
+	ret = misc_register(&raw->misc);
+	if (ret) {
+		kref_put(&raw->ref, ir_spi_raw_free);
+		return ret;
+	}
+
+	spi_set_drvdata(idata->spi, raw);
+	return 0;
+}
+
+static void ir_spi_raw_unregister(struct spi_device *spi)
+{
+	struct ir_spi_raw *raw = spi_get_drvdata(spi);
+
+	if (!raw)
+		return;
+
+	misc_deregister(&raw->misc);
+	mutex_lock(&raw->lock);
+	raw->idata = NULL;
+	mutex_unlock(&raw->lock);
+	kref_put(&raw->ref, ir_spi_raw_free);
+}
+#endif
 
 static int ir_spi_set_tx_carrier(struct rc_dev *dev, u32 carrier)
 {
@@ -119,9 +282,13 @@ static int ir_spi_probe(struct spi_device *spi)
 	if (!idata)
 		return -ENOMEM;
 
-	idata->regulator = devm_regulator_get(&spi->dev, "irda_regulator");
-	if (IS_ERR(idata->regulator))
-		return PTR_ERR(idata->regulator);
+	/* The stock gauguin node has no switchable LED supply. */
+	if (!of_device_is_compatible(spi->dev.of_node, "ir-spi")) {
+		idata->regulator = devm_regulator_get(&spi->dev,
+						      "irda_regulator");
+		if (IS_ERR(idata->regulator))
+			return PTR_ERR(idata->regulator);
+	}
 
 	idata->rc = devm_rc_allocate_device(&spi->dev, RC_DRIVER_IR_RAW_TX);
 	if (!idata->rc)
@@ -149,16 +316,31 @@ static int ir_spi_probe(struct spi_device *spi)
 
 	idata->freq = IR_SPI_DEFAULT_FREQUENCY;
 
-	return devm_rc_register_device(&spi->dev, idata->rc);
+	ret = devm_rc_register_device(&spi->dev, idata->rc);
+	if (ret)
+		return ret;
+
+#ifdef CONFIG_IR_SPI_XIAOMI
+	ret = ir_spi_raw_register(idata);
+	if (ret)
+		dev_warn(&spi->dev, "Cannot register ir_spi: %d\n", ret);
+#endif
+	return 0;
 }
 
 static int ir_spi_remove(struct spi_device *spi)
 {
+#ifdef CONFIG_IR_SPI_XIAOMI
+	ir_spi_raw_unregister(spi);
+#endif
 	return 0;
 }
 
 static const struct of_device_id ir_spi_of_match[] = {
 	{ .compatible = "ir-spi-led" },
+#ifdef CONFIG_IR_SPI_XIAOMI
+	{ .compatible = "ir-spi" },
+#endif
 	{},
 };
 MODULE_DEVICE_TABLE(of, ir_spi_of_match);

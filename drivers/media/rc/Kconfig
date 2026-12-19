@@ -304,6 +304,16 @@ config IR_SPI
 	  To compile this driver as a module, choose M here: the module will be
 	  called ir-spi.
 
+config IR_SPI_XIAOMI
+	bool "Xiaomi raw IR transmitter interface"
+	depends on IR_SPI
+	help
+	  Expose /dev/ir_spi for Xiaomi consumer IR services which send
+	  pre-modulated SPI words. The standard LIRC interface remains
+	  available for applications that provide pulse and space timings.
+	  Select this only on devices supporting 32-bit SPI transfers
+	  at 1.92 MHz with the Xiaomi consumer IR HAL. If unsure, say N.
+
 config IR_STREAMZAP
 	tristate "Streamzap PC Remote IR Receiver"
 	depends on USB_ARCH_HAS_HCD
