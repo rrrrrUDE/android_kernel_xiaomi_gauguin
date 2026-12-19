@@ -1077,29 +1077,33 @@ static int32_t nvt_parse_dt(struct device *dev, struct device_node *np)
 }
 #endif
 
-static bool nvt_cmds_panel_info(void)
+static bool nvt_is_tianma_panel(void)
 {
-	bool panel_id = false;
-	char display_node[37] = {'\0'};
-	char *match = (char *) strnstr(saved_command_line,
-				"msm_drm.dsi_display0=",
-				strlen(saved_command_line));
-	if (match) {
-		memcpy(display_node, (match + strlen("msm_drm.dsi_display0=")),
-			sizeof(display_node) - 1);
-		NVT_LOG("%s: display_node is %s\n", __func__, display_node);
-		if (!strncmp(display_node, "qcom,mdss_dsi_j17_36_02_0a_dsc_video",
-					strlen("qcom,mdss_dsi_j17_36_02_0a_dsc_video"))) {
-			panel_id = true;
-			panel_is_tianma = 1;
-		}
+	static const char tianma[] = "qcom,mdss_dsi_j17_36_02_0a_dsc_video";
+	static const char csot[] = "qcom,mdss_dsi_j17_42_02_0b_dsc_video";
+	static const char key[] = "msm_drm.dsi_display0=";
+	const char *value;
+
+	/* Some bootloaders omit the panel override from the command line. */
+	if (active_panel) {
+		struct device_node *node = active_panel->dev->of_node;
+
+		if (of_node_name_eq(node, tianma))
+			return true;
+		if (of_node_name_eq(node, csot))
+			return false;
 	}
-	return panel_id;
+
+	value = strstr(saved_command_line, key);
+	if (!value)
+		return false;
+
+	return !strncmp(value + sizeof(key) - 1, tianma, sizeof(tianma) - 1);
 }
 
 static inline int dsi_panel_lockdown_info_read(unsigned char *plockdowninfo)
 {
-	if (nvt_cmds_panel_info()) {
+	if (panel_is_tianma) {
 		NVT_LOG("%s: lockdown panel is tianma\n", __func__);
 		plockdowninfo[0] = 0x46;
 		plockdowninfo[1] = 0x36;
@@ -1123,35 +1127,18 @@ static inline int dsi_panel_lockdown_info_read(unsigned char *plockdowninfo)
 	return 1;
 }
 
-static int nvt_get_panel_type(struct nvt_ts_data *ts_data)
+static int nvt_get_panel_type(struct nvt_ts_data *data)
 {
-	int i;
-	u8 *lockdown = ts_data->lockdown_info;
-	struct nvt_config_info *panel_list = ts->config_array;
+	const struct nvt_config_info *cfg = data->config_array;
+	unsigned int i;
 
-	for (i = 0; i < ts->config_array_size; i++) {
-
-		if (lockdown[0] == panel_list[i].tp_vendor) {
-			if(lockdown[0] == 0x46) {
-				break;
-			}
-			if (lockdown[7] == panel_list[i].glass_vendor) {
-				break;
-			}
-		}
+	for (i = 0; i < data->config_array_size; i++) {
+		if (data->lockdown_info[0] == cfg[i].tp_vendor &&
+		    data->lockdown_info[1] == cfg[i].display_maker)
+			return i;
 	}
 
-	ts->panel_index = i;
-
-	if (i >= ts->config_array_size) {
-		NVT_ERR("mismatch panel type, use default fw");
-		ts->panel_index = -EINVAL;
-		return ts->panel_index;
-	}
-
-	NVT_LOG("match panle type, fw is [%s], mp is [%s]",
-		panel_list[i].nvt_fw_name, panel_list[i].nvt_mp_name);
-	return ts->panel_index;
+	return -EINVAL;
 }
 
 bool is_lockdown_empty(u8 *lockdown)
@@ -1173,8 +1160,9 @@ void nvt_match_fw(void)
 	NVT_LOG("start match fw name");
 	if (is_lockdown_empty(ts->lockdown_info))
 		flush_delayed_work(&ts->nvt_lockdown_work);
-	if (nvt_get_panel_type(ts) < 0) {
-		if (nvt_cmds_panel_info()) {
+	ts->panel_index = nvt_get_panel_type(ts);
+	if (ts->panel_index < 0) {
+		if (panel_is_tianma) {
 			NVT_LOG("%s: panel is first\n", __func__);
 			ts->fw_name = DEFAULT_BOOT_UPDATE_FIRMWARE_FIRST;
 			ts->mp_name = DEFAULT_MP_UPDATE_FIRMWARE_FIRST;
@@ -1800,6 +1788,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	if (ret)
 		return -EPROBE_DEFER;
 
+	panel_is_tianma = nvt_is_tianma_panel();
 	ts = kzalloc(sizeof(struct nvt_ts_data), GFP_KERNEL);
 	if (ts == NULL) {
 		NVT_ERR("failed to allocated memory for nvt ts data\n");
@@ -2042,7 +2031,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 			goto err_register_drm_notif_failed;
 	}
 
-	nvt_cmds_panel_info();
 	bTouchIsAwake = 1;
 	ret = nvt_mi_register(ts);
 	if (ret)
