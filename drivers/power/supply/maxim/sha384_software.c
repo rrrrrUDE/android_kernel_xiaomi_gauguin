@@ -61,26 +61,20 @@
 ///
 int sha3_256_hmac(unsigned char *key, int key_len, unsigned char *message, int msg_len, unsigned char *mac)
 {
+	enum { blocksize = 136, hashsize = UCL_SHA3_256_HASHSIZE };
+	enum { max_msg_len = 512 };
+	/* ucl_sha3_finish() writes the full state before truncation. */
+	unsigned char digest[SHA3_SPONGE_WORDS * 8];
+	unsigned char input[blocksize + max_msg_len];
+	unsigned char opad[blocksize];
+	unsigned char ipad[blocksize];
 	int i;
-	unsigned char thash[256];
-	unsigned char tmac[256];
-	unsigned char cat_input_thash[1024];
-	unsigned char cat_input_final[1024];
-
-	int blocksize = 136;
-	int hashsize = 32;
-	unsigned char opad[136];
-	unsigned char ipad[136];
 
 	memset(opad, 0x5C, blocksize);
 	memset(ipad, 0x36, blocksize);
 
-	//  Check to see if key is larger then blocksize
-	if (key_len > blocksize)
-		return 0;  // Not supported
-
-	// check for blocks too big
-	if (msg_len > 512)
+	if (key_len < 0 || key_len > blocksize ||
+	    msg_len < 0 || msg_len > max_msg_len)
 		return 0;
 
 	// Loop through bytes of ipad/opad and XOR with key
@@ -92,18 +86,18 @@ int sha3_256_hmac(unsigned char *key, int key_len, unsigned char *message, int m
 	}
 
 	// thash = hash(ipad || message)
-	memcpy(cat_input_thash, ipad, blocksize);
-	memcpy(&cat_input_thash[blocksize], message, msg_len);
+	memcpy(input, ipad, blocksize);
+	memcpy(&input[blocksize], message, msg_len);
 
-	ucl_sha3_256(thash, cat_input_thash, blocksize + msg_len);
+	ucl_sha3_256(digest, input, blocksize + msg_len);
 
 	// return hash(opad || thash)
-	memcpy(cat_input_final, opad, blocksize);
-	memcpy(&cat_input_final[blocksize], thash, hashsize);
+	memcpy(input, opad, blocksize);
+	memcpy(&input[blocksize], digest, hashsize);
 
-	ucl_sha3_256(tmac, cat_input_final, blocksize + hashsize);
+	ucl_sha3_256(digest, input, blocksize + hashsize);
 
-	memcpy(mac, tmac, hashsize);
+	memcpy(mac, digest, hashsize);
 
 	return 1;
 }
